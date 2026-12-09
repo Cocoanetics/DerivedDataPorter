@@ -206,10 +206,18 @@ the new build folder then and build from nothing. `otherFolders:` takes the pair
 ## Development
 
 ```
-swift test               # the unit tests, about two seconds
-Scripts/lint.sh          # swift-format lint, strict
-Scripts/lint.sh --fix    # format in place, then lint
+swift test                 # the unit tests, a second or two
+Scripts/lint.sh            # swift-format and SwiftLint, both strict
+Scripts/lint.sh --fix      # let both rewrite what they can, then lint
+Scripts/install-hooks.sh   # once per clone: the same for the files of each commit
 ```
+
+`swift format`, which comes with the toolchain, lays the code out as `.swift-format` says.
+[SwiftLint](https://github.com/realm/SwiftLint) (`brew install swiftlint`) looks at the rest;
+`.swiftlint.yml` says where its rules were changed and why. On GitHub every pull request is
+built and tested on macOS and checked for its formatting (`.github/workflows/swift.yml`), and
+linted with the SwiftLint version that `.swiftlint-version` names
+(`.github/workflows/swiftlint.yml`).
 
 The tests in `Tests/DerivedDataPorterTests` check the library against what the tools themselves
 compute, in three ways:
