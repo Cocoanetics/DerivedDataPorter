@@ -1,0 +1,429 @@
+import Foundation
+
+/// One relocation of a build folder from worktree A to worktree B.
+///
+///     let report = try Relocation(
+///         oldWorktree: seed, newWorktree: checkout,
+///         oldBuildFolder: seed + "/.build", newBuildFolder: checkout + "/.build"
+///     ).run()
+///
+/// `run()` blocks and spreads the work over all cores, so call it off the main actor. When it
+/// throws, remove the new build folder and build from nothing.
+public struct Relocation: Sendable {
+    let oldWorktree: String
+    let newWorktree: String
+    let oldDerivedData: String
+    let newDerivedData: String
+    let clones: Bool
+    let alignsSourceTimes: Bool
+    let keepsLogs: Bool
+    let refreshesModules: Bool
+    let mapping: PathMapping
+    /// How many of the mapping's pairs are paths of folders: the worktree, the build folder and
+    /// the other folders. The pairs after them are names.
+    private let movedPaths: Int
+    private let oldFolder: String
+    private let newFolder: String
+
+    /// Resolves the paths and fails if a pair differs in length.
+    ///
+    /// - Parameters:
+    ///   - oldWorktree: The checkout the build folder was built from.
+    ///   - newWorktree: The checkout that will use the clone.
+    ///   - oldBuildFolder: Xcode's DerivedData folder or the scratch folder of `swift build`.
+    ///   - newBuildFolder: Where to create the clone; must not exist unless `clones` is false.
+    ///   - otherFolders: Folders outside the worktree and the build folder that the build folder
+    ///     names and that have another path for the new worktree, such as the second folder Xcode
+    ///     keeps for a package. Their paths are replaced; the folders themselves are not touched.
+    ///   - clones: Pass false if `newBuildFolder` already is a copy of `oldBuildFolder`.
+    ///   - alignsSourceTimes: Give files in the new worktree that are identical to the old one
+    ///     the old modification time, which build records are keyed on.
+    ///   - keepsLogs: Keep the build logs, which cannot be patched.
+    ///   - refreshesModules: Give Swift modules the module names of the new paths, which runs the
+    ///     Swift compiler the folder was built with once per target. Without it, the first edit of a
+    ///     target recompiles every target that imports it; see Docs/Modules.md.
+    public init(
+        oldWorktree: String, newWorktree: String, oldBuildFolder oldDerivedData: String,
+        newBuildFolder newDerivedData: String, otherFolders: [(old: String, new: String)] = [],
+        clones: Bool = true, alignsSourceTimes: Bool = true, keepsLogs: Bool = false,
+        refreshesModules: Bool = true
+    ) throws {
+        // A destination may not exist yet, so only its parent can be resolved.
+        func canonicalDestination(_ path: String) -> String {
+            let destination = URL(fileURLWithPath: path).standardizedFileURL
+            return canonicalPath(destination.deletingLastPathComponent().path) + "/" + destination.lastPathComponent
+        }
+        self.oldWorktree = canonicalPath(oldWorktree)
+        self.newWorktree = canonicalPath(newWorktree)
+        self.oldDerivedData = canonicalPath(oldDerivedData)
+        self.newDerivedData = canonicalDestination(newDerivedData)
+        let others = otherFolders.map {
+            PathMapping.Pair(old: canonicalPath($0.old), new: canonicalDestination($0.new))
+        }
+        movedPaths = 2 + others.count
+        self.clones = clones
+        self.alignsSourceTimes = alignsSourceTimes
+        self.keepsLogs = keepsLogs
+        self.refreshesModules = refreshesModules
+        let oldFolder = URL(fileURLWithPath: self.oldWorktree).lastPathComponent
+        let newFolder = URL(fileURLWithPath: self.newWorktree).lastPathComponent
+        // A distinctive folder name is replaced wherever it stands. That covers every place in
+        // which a plain one is replaced, and each pattern less is one search less through every file.
+        let distinctive = PathMapping.distinctiveNamePairs(oldFolder: oldFolder, newFolder: newFolder)
+        let identity = PathMapping.packageIdentityPairs(oldFolder: oldFolder, newFolder: newFolder)
+        mapping = try PathMapping(
+            pairs: [
+                .init(old: self.oldWorktree, new: self.newWorktree),
+                .init(old: self.oldDerivedData, new: self.newDerivedData),
+            ] + others + (distinctive.isEmpty ? identity : distinctive),
+            ancestors: PathMapping.ancestorPairs(oldWorktree: self.oldWorktree, newWorktree: self.newWorktree),
+            oldFolder: oldFolder, newFolder: newFolder)
+        self.oldFolder = oldFolder
+        self.newFolder = newFolder
+    }
+
+    /// Clones and patches the build folder. Throws a `PorterError` if the destination exists or
+    /// the folder cannot be copied; everything it merely could not reproduce is in the report.
+    public func run() throws -> Report {
+        var report = Report()
+        let start = Date()
+        if clones {
+            guard !FileManager.default.fileExists(atPath: newDerivedData) else {
+                throw PorterError("\(newDerivedData) already exists; remove it or pass --in-place")
+            }
+            try Relocator.clone(from: oldDerivedData, to: newDerivedData)
+        }
+        report.cloneDuration = Date().timeIntervalSince(start)
+        if !keepsLogs {
+            // Build logs are compressed, cannot be patched, and are not build inputs.
+            for root in buildRoots { try? FileManager.default.removeItem(atPath: root + "/Logs") }
+        }
+
+        let patchStart = Date()
+        let tally = Tally()
+        let intermediates = intermediatesFolders()
+        renamePluginOutputs()
+        // Read before anything is patched: the build databases still name every file as it was built.
+        var mapping = mapping
+        mapping.hashes = Relocator.pathHashes(in: intermediates, mapping: mapping)
+        var stepStart = Date()
+        func finish(_ step: String) {
+            report.stepDurations.append((step, Date().timeIntervalSince(stepStart)))
+            stepStart = Date()
+        }
+        let buildData = intermediates.map { $0 + "/XCBuildData" }
+        // Before anything is patched as well: a folder's number is checked against the command
+        // line it was computed from.
+        let headers = PrecompiledHeaders.folders(buildData: buildData, mapping: mapping)
+        report.headers.unexplained = headers.unexplained
+        let renumbered = PrecompiledHeaders.replacements(
+            for: PrecompiledHeaders.rename(headers.folders, outcome: &report.headers))
+        mapping.folderNumbers = renumbered.patterns
+        mapping.resizedFolders = renumbered.resized
+        if !headers.folders.isEmpty || headers.unexplained > 0 { finish("headers") }
+        let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping)
+        finish("caches")
+        let untouched = Relocator.patchTree(at: newDerivedData, mapping: mapping, tally: tally)
+        finish("files")
+        if alignsSourceTimes {
+            // Before the modules: a module is only emitted again if its sources are as they were built.
+            Relocator.syncSourceTimes(from: oldWorktree, to: newWorktree, tally: tally)
+            finish("source times")
+        }
+        for folder in buildData {
+            // Before the signatures: a rule is found and signed under the name of its task.
+            if !mapping.resizedFolders.isEmpty {
+                report.headers.notes += PrecompiledHeaders.rewrite(buildData: folder, mapping: mapping)
+                finish("headers")
+            }
+            let customTasks = try CustomTaskName.relocate(buildData: folder, mapping: mapping)
+            mapping.taskHashes += customTasks.hashes
+            report.customTasks.add(customTasks.outcome)
+            finish("plugins")
+            report.signatures.add(try SignatureRelocator.relocate(buildData: folder, mapping: mapping))
+            finish("signatures")
+            report.buildRecords.add(SwiftDriverRecord.relocate(buildData: folder, mapping: mapping))
+            finish("swift driver")
+        }
+        report.plugins = PluginRecord.relocate(root: newDerivedData, mapping: mapping)
+        finish("plugins")
+        if refreshesModules {
+            let mapping = mapping
+            report.modules = ModuleRelocator.relocate(
+                buildData: buildData, root: newDerivedData, oldPath: { mapping.reversing(in: $0) })
+            report.stepDurations += report.modules.durations.map { ("modules: " + $0.part, $0.duration) }
+            stepStart = Date()
+        }
+        report.index = IndexStoreRelocator.relocate(root: newDerivedData, mapping: mapping, outcome: dropped)
+        finish("index")
+        report.restoredDirectoryTimes = Relocator.restoreDirectoryTimes(
+            from: oldDerivedData, to: newDerivedData, mapping: mapping)
+        finish("directories")
+        report.patchDuration = Date().timeIntervalSince(patchStart)
+
+        // The check looks for the paths themselves, absolute, relative to a folder above them and
+        // packed, which is what it promises, not for the shorter patterns derived from them.
+        let oldPaths = mapping.pairs.prefix(movedPaths).map(\.old)
+        report.leftovers = Relocator.leftovers(
+            at: newDerivedData,
+            patterns: PathMapping.patterns(finding: oldPaths) + mapping.relativePatterns,
+            packed: PackedStrings.patterns(finding: oldPaths), untouched: untouched, includesProfiles: false)
+        finish("leftovers")
+        report.tally = tally
+        // SDK modules inside the folder get names that hash its path; see Docs/Modules.md.
+        report.refreshedModules = refreshesModules
+        report.hasPrivateSDKModules = intermediates.contains {
+            let products = ($0 as NSString).deletingLastPathComponent
+            let root =
+                (products as NSString).lastPathComponent == "Build"
+                ? (products as NSString).deletingLastPathComponent : products
+            return FileManager.default.fileExists(atPath: root + "/SDKExplicitPrecompiledModules")
+        }
+        report.totalDuration = Date().timeIntervalSince(start)
+        return report
+    }
+}
+
+extension Relocation {
+    /// The build folders inside the relocated folder: itself, and a `DerivedData` folder in it.
+    /// MissionControl, for one, keeps Xcode's DerivedData inside the scratch folder of `swift build`.
+    /// Each can hold a second build folder, `Index.noindex`, in which Xcode builds what its editor
+    /// and its index need: modules of the targets a file depends on, and macros.
+    private var buildRoots: [String] {
+        [newDerivedData, newDerivedData + "/DerivedData"].flatMap { [$0, $0 + "/Index.noindex"] }
+    }
+
+    /// Where the build systems keep their intermediate files and their own records.
+    ///
+    /// Xcode's DerivedData has them under `Build`; the scratch folder of `swift build`, which uses
+    /// the same build engine, has them under `out`.
+    private func intermediatesFolders() -> [String] {
+        buildRoots.flatMap { root in ["Build", "out"].map { root + "/" + $0 + "/Intermediates.noindex" } }
+            .filter { FileManager.default.fileExists(atPath: $0 + "/XCBuildData") }
+    }
+
+    /// The folders that the build tool plugins of a root package write to are named after the
+    /// package's identity, which is the name of the checkout folder in lowercase: Xcode's
+    /// `BuildToolPluginIntermediates/<identity>.output` and `plugins/outputs/<identity>` of
+    /// `swift build`.
+    ///
+    /// Each is renamed in the spelling it has. A volume that ignores case would find the folder
+    /// under the checkout's own spelling as well, but the sandbox of a plugin's command names the
+    /// folder as the volume spells it, and that name is part of the task's hash.
+    private func renamePluginOutputs() {
+        guard oldFolder != newFolder else { return }
+        var parents: [(path: String, suffix: String)] = []
+        for root in buildRoots {
+            parents.append((root + "/" + PathMapping.swiftBuildPluginOutputs + "/", ""))
+            for products in ["Build", "out"] {
+                let intermediates = root + "/" + products + "/Intermediates.noindex/"
+                parents.append((intermediates + PathMapping.pluginOutputParent + "/", PathMapping.pluginOutputSuffix))
+            }
+        }
+        let spellings: [(String) -> String] = [{ $0 }, { $0.lowercased() }]
+        for (parent, suffix) in parents {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [] {
+                guard let spell = spellings.first(where: { name == $0(oldFolder) + suffix }) else { continue }
+                try? FileManager.default.moveItem(atPath: parent + name, toPath: parent + spell(newFolder) + suffix)
+            }
+        }
+    }
+}
+
+extension Relocation {
+    /// What a relocation did, and what it could not do.
+    public struct Report: Sendable {
+        /// Signatures and hashes that were recomputed for the new paths.
+        public var recomputedSignatures: Int { signatures.rewritten + buildRecords.rewritten }
+
+        /// Build tasks that will run again in the new location, counted by the tool that runs
+        /// them, because the stored signature could not be reproduced.
+        public var tasksThatRunAgain: [String: Int] {
+            var result = signatures.unexplained
+            if buildRecords.unexplained > 0 { result["swift-driver", default: 0] += buildRecords.unexplained }
+            if customTasks.unexplained > 0 { result["custom-task", default: 0] += customTasks.unexplained }
+            if headers.unexplained > 0 { result["precompiled-header", default: 0] += headers.unexplained }
+            return result
+        }
+
+        /// Swift targets whose module still records module names of the old paths, counted by the
+        /// reason. Editing such a target recompiles every target that imports it.
+        public var modulesLeftAlone: [String: Int] { modules.skipped.mapValues(\.count) }
+
+        /// Things that went wrong with single files or targets; the relocation carried on.
+        public var notes: [String] { tally.notes + headers.notes + modules.notes }
+
+        /// Whether no file mentions an old path any more. Two things are left out: profiles,
+        /// which have to keep the names they were written with (`untouchedProfiles`), and
+        /// coverage data that could not be written again (`staleCoverageData`).
+        public var isComplete: Bool { leftovers.isEmpty }
+
+        /// Lists of source files in coverage data that name the new paths now.
+        public var rewrittenCoverageLists: Int { tally["coverageLists"] }
+
+        /// Lists of source files that had no room for the new paths, and images whose coverage
+        /// data is not laid out as expected. A coverage report lists their source files under
+        /// the old paths until they are compiled again.
+        public var staleCoverageData: Int { tally["coverageListsKept"] + tally["coverageUnknown"] }
+
+        /// Profiles (`.profraw`, `.profdata`). They are left as they are: a profile finds a
+        /// function by its name, and the name of a function that is private to its file begins
+        /// with the path the file had when it was compiled.
+        public var untouchedProfiles: Int { tally["profiles"] }
+
+        public internal(set) var cloneDuration: TimeInterval = 0
+        public internal(set) var patchDuration: TimeInterval = 0
+        public internal(set) var totalDuration: TimeInterval = 0
+        /// How long each step took, in the order they ran; a step that ran twice is listed twice.
+        public internal(set) var stepDurations: [(step: String, duration: TimeInterval)] = []
+        var tally = Tally()
+        var signatures = SignatureRelocator.Outcome()
+        var buildRecords = SwiftDriverRecord.Outcome()
+        var plugins = PluginRecord.Outcome()
+        var customTasks = CustomTaskName.Outcome()
+        var headers = PrecompiledHeaders.Outcome()
+        var modules = ModuleRelocator.Outcome()
+        var refreshedModules = false
+        var index = IndexStoreRelocator.Outcome()
+        var restoredDirectoryTimes = 0
+        /// Files that still mention an old path.
+        public internal(set) var leftovers: [String] = []
+        var hasPrivateSDKModules = false
+
+        /// A table of what was done, one row per step.
+        public var summary: String {
+            func milliseconds(_ duration: TimeInterval) -> String { String(format: "%.0f ms", duration * 1000) }
+            func row(_ label: String, _ text: String) -> String {
+                label.padding(toLength: 13, withPad: " ", startingAt: 0) + text
+            }
+
+            let unexplained = signatures.unexplained.sorted { $0.key < $1.key }.map { "\($0.value) \($0.key)" }
+            let leftAlone = modules.skipped.sorted { $0.key < $1.key }.map { reason, names in
+                "\(names.count) \(reason) (" + names.sorted().prefix(3).joined(separator: ", ")
+                    + (names.count > 3 ? ", …)" : ")")
+            }
+            let notNeeded = [
+                modules.dependencies == 0 ? nil : "\(modules.dependencies) of dependencies",
+                modules.unimported == 0 ? nil : "\(modules.unimported) that no target imports",
+            ].compactMap { $0 }
+            let moduleSummary =
+                !refreshedModules
+                ? "left as they are"
+                : modules.targets == 0
+                    ? "no Swift targets with explicit modules"
+                    : "\(modules.refreshed) of \(modules.targets) Swift modules emitted again"
+                        + (modules.fromOldSources == 0
+                            ? "" : " (\(modules.fromOldSources) from sources of the old worktree)")
+                        + ", \(modules.unchanged) unchanged, \(modules.renamedModules) precompiled modules renamed"
+                        + (notNeeded.isEmpty ? "" : "; not needed: " + notNeeded.joined(separator: ", "))
+                        + (leftAlone.isEmpty ? "" : "; left alone: " + leftAlone.joined(separator: ", "))
+            var lines = [
+                row("clone", milliseconds(cloneDuration)),
+                row(
+                    "patch",
+                    "\(milliseconds(patchDuration))  \(tally["patchedFiles"]) of \(tally["scannedFiles"]) files, "
+                        + "\(tally["replacements"]) replacements, \(tally["patchedSymlinks"]) symlinks, "
+                        + "\(tally["databases"]) SQLite databases, \(tally["resignedFiles"]) code signatures"
+                        + (tally["nameTables"] == 0 ? "" : ", \(tally["nameTables"]) debug name tables")
+                        + (tally["staleNameTables"] == 0
+                            ? "" : " (\(tally["staleNameTables"]) more not reproducible)")
+                        + (tally["renamedFiles"] == 0 ? "" : ", \(tally["renamedFiles"]) files renamed")),
+                row(
+                    "signatures",
+                    "\(signatures.rewritten) rule signatures recomputed"
+                        + (unexplained.isEmpty ? "" : "; not reproducible: " + unexplained.joined(separator: ", "))),
+                row(
+                    "swift driver",
+                    "\(buildRecords.rewritten) build records rehashed"
+                        + (buildRecords.unexplained == 0 ? "" : ", \(buildRecords.unexplained) not reproducible")),
+                row("modules", moduleSummary),
+            ]
+            if plugins.rewritten + plugins.unexplained + customTasks.renamed + customTasks.unexplained > 0 {
+                lines.append(
+                    row(
+                        "plugins",
+                        "\(plugins.rewritten) compile records rehashed"
+                            + (plugins.unexplained == 0 ? "" : ", \(plugins.unexplained) not reproducible")
+                            + (customTasks.renamed == 0 ? "" : ", \(customTasks.renamed) build commands renamed")
+                            + (customTasks.unexplained == 0
+                                ? "" : ", \(customTasks.unexplained) build commands not reproducible")))
+            }
+            if headers.renamed + headers.unexplained > 0 {
+                lines.append(
+                    row(
+                        "headers",
+                        "\(headers.renamed) folders of precompiled headers renamed"
+                            + (headers.resized == 0
+                                ? "" : " (\(headers.resized) to a number of another length, linked from the old one)")
+                            + (headers.unexplained == 0 ? "" : ", \(headers.unexplained) not reproducible")))
+            }
+            lines += [
+                row(
+                    "index",
+                    "\(index.renamedUnits) units renamed, "
+                        + (index.linkedUnits == 0 ? "" : "\(index.linkedUnits) further names of module units, ")
+                        + "\(index.unexplainedUnits) not re-derivable, "
+                        + "\(index.removedDatabases) derived databases and "
+                        + "\(index.removedCachedModules) of \(index.removedCachedModules + index.keptCachedModules) "
+                        + "cached modules dropped"
+                ),
+                row("directories", "\(restoredDirectoryTimes) modification times restored"),
+                row(
+                    "source times",
+                    "\(tally["sourcesSynced"]) aligned, \(tally["sourcesDiffering"]) differing, "
+                        + "\(tally["sourcesOnlyInNew"]) only in new worktree"
+                        + (tally["gitIndexesRefreshed"] == 0 ? "" : ", git index refreshed")),
+                row("leftovers", "\(leftovers.count) files still mention an old path"),
+            ]
+            lines += leftovers.prefix(20).map { "  \($0)" }
+            if tally["coverageLists"] + staleCoverageData + untouchedProfiles + tally["coveragePlainNames"] > 0 {
+                let stale = [
+                    tally["coverageListsKept"] == 0 ? nil : "\(tally["coverageListsKept"]) lists without room for it",
+                    tally["coverageUnknown"] == 0 ? nil : "\(tally["coverageUnknown"]) images in an unknown form",
+                ].compactMap { $0 }
+                lines.append(
+                    row(
+                        "coverage",
+                        "\(tally["coverageLists"]) lists of source files rewritten in \(tally["coverageFiles"]) files"
+                            + (stale.isEmpty ? "" : "; not rewritten: " + stale.joined(separator: ", "))
+                            + (untouchedProfiles == 0 ? "" : "; \(untouchedProfiles) profiles left as they are")))
+                if !stale.isEmpty {
+                    lines += [
+                        "  note: A coverage report lists the source files of what was not rewritten under their",
+                        "        old paths until they are compiled again.",
+                    ]
+                }
+                if tally["coveragePlainNames"] > 0 {
+                    lines += [
+                        "  note: \(tally["coveragePlainNames"]) files hold the names of functions uncompressed. They keep the old",
+                        "        paths, which a profile finds the functions by, and are among the leftovers.",
+                    ]
+                }
+            }
+            lines += notes.prefix(20).map { "  note: \($0)" }
+            if !modules.skipped.isEmpty {
+                lines += [
+                    "  note: The modules left alone record module names of the old paths. Editing one of those",
+                    "        targets recompiles every target that imports it; see Docs/Modules.md.",
+                ]
+            } else if !refreshedModules, hasPrivateSDKModules {
+                lines += [
+                    "  note: SDK modules live inside this build folder, so their names depend on its path. The",
+                    "        first edit of a target rebuilds them and recompiles every target that imports it.",
+                ]
+            }
+            var perStep: [(step: String, duration: TimeInterval)] = []
+            for (step, duration) in stepDurations {
+                if let index = perStep.firstIndex(where: { $0.step == step }) {
+                    perStep[index].duration += duration
+                } else {
+                    perStep.append((step, duration))
+                }
+            }
+            lines.append(
+                row("timing", perStep.map { "\($0.step) \(milliseconds($0.duration))" }.joined(separator: ", ")))
+            lines.append(row("total", milliseconds(totalDuration)))
+            return lines.joined(separator: "\n")
+        }
+    }
+}

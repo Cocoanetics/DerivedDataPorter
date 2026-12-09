@@ -1,0 +1,148 @@
+import Foundation
+
+/// Fixes the parts of an index store that byte patching cannot: unit file names and the derived database.
+enum IndexStoreRelocator {
+    struct Outcome {
+        var renamedUnits = 0
+        /// Names that units of modules keep or get besides the one of their path.
+        var linkedUnits = 0
+        /// Units that mention a moved path but whose name could not be re-derived.
+        var unexplainedUnits = 0
+        var removedDatabases = 0
+        var removedCachedModules = 0
+        /// Cached Swift modules that name no moved path and stay as they are.
+        var keptCachedModules = 0
+    }
+
+    /// The name clang and swiftc give the unit for an output path: file name, dash, XXH3 of the path in base 36.
+    static func unitName(forOutputPath path: String) -> String {
+        (path as NSString).lastPathComponent + "-" + String(XXH3.hash(path), radix: 36, uppercase: true)
+    }
+
+    /// Removes the caches that cannot be patched and are rebuilt on demand. Run this before the
+    /// files are patched, so that no time is spent on what is thrown away.
+    static func dropCaches(root: String, mapping: PathMapping) -> Outcome {
+        var outcome = Outcome()
+        let listing = TreeListing(root: root)
+        // IndexStoreDB keys its LMDB tables by hashes of paths. It is a cache over the store and is
+        // rebuilt from the unit files on first open, so the patched copy is dropped.
+        var removed: Set<String> = []
+        for file in listing.files where file.hasSuffix("/data.mdb") {
+            var directory = (file as NSString).deletingLastPathComponent
+            while directory.count > root.count, (directory as NSString).lastPathComponent.wholeMatch(of: /v\d+/) == nil
+            {
+                directory = (directory as NSString).deletingLastPathComponent
+            }
+            guard directory.count > root.count, removed.insert(directory).inserted else { continue }
+            if (try? FileManager.default.removeItem(atPath: directory)) != nil { outcome.removedDatabases += 1 }
+        }
+
+        // An implicit module cache holds what compilers built on demand, and they build it again.
+        // A precompiled Clang module in it names the cache and the working directory it was built
+        // for, in packed form (see `PackedStrings`): kept in another place, even with nothing a
+        // byte search finds in it, it makes sourcekitd fail with "Loading the standard library
+        // failed". All of them are removed. A Swift module in a cache was compiled from an
+        // interface and keeps its paths as plain bytes: one that names a moved path is removed,
+        // any other stays as it is. The standard library is such a module where the toolchain has
+        // no prebuilt one that fits, and it takes longer to build than everything else in a cache.
+        let caches: Set<Substring> = ["ModuleCache", "ModuleCache.noindex"]
+        let cached = listing.files.filter { file in
+            (file.hasSuffix(".pcm") || file.hasSuffix(".swiftmodule"))
+                && !caches.isDisjoint(with: file.dropFirst(root.count).split(separator: "/"))
+        }
+        let unaffected = Slots<Bool>(count: cached.count)
+        DispatchQueue.concurrentPerform(iterations: cached.count) { index in
+            guard cached[index].hasSuffix(".swiftmodule") else { return }
+            let found = try? FilePatcher.matches(of: mapping.patterns, hashes: mapping.hashes, inFileAt: cached[index])
+            if found?.isEmpty == true { unaffected.set(index, true) }
+        }
+        var emptied: Set<String> = []
+        for (file, isUnaffected) in zip(cached, unaffected.all) {
+            if isUnaffected == true {
+                outcome.keptCachedModules += 1
+                continue
+            }
+            guard (try? FileManager.default.removeItem(atPath: file)) != nil else { continue }
+            // Clang notes beside a module when it last checked it.
+            try? FileManager.default.removeItem(atPath: file + ".timestamp")
+            outcome.removedCachedModules += 1
+            let folder = (file as NSString).deletingLastPathComponent
+            if !caches.contains(Substring((folder as NSString).lastPathComponent)) { emptied.insert(folder) }
+        }
+        // A cache keeps its modules in folders named after a hash of the compiler's options. Where
+        // those hold a moved path, no compiler looks into the folder again; elsewhere the compiler
+        // makes it anew. An emptied one is removed either way.
+        for folder in emptied { rmdir(folder) }
+        return outcome
+    }
+
+    /// Gives the unit files the names of their new paths. `root` is an already patched tree in
+    /// which precompiled modules have their new names, `outcome` what `dropCaches` reported.
+    static func relocate(root: String, mapping: PathMapping, outcome: Outcome = Outcome()) -> Outcome {
+        var outcome = outcome
+        let listing = TreeListing(root: root)
+
+        // A unit is named after a hash of its output path. Xcode passes a path relative to the build
+        // directory, so its units keep their names; sourcekit-lsp passes an absolute one.
+        for directory in listing.directories where (directory as NSString).lastPathComponent == "units" {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [] {
+                guard let dash = name.lastIndex(of: "-") else { continue }
+                let base = String(name[..<dash])
+                let path = directory + "/" + name
+                guard let data = FileManager.default.contents(atPath: path) else { continue }
+                var explained = false
+                // The name before the move: a hash of the source path in it has been replaced by now.
+                let oldName = mapping.reversing(in: name)
+                for candidate in outputPathCandidates(in: data, endingWith: base) {
+                    let old = mapping.reversing(in: candidate)
+                    guard unitName(forOutputPath: old) == oldName else { continue }
+                    explained = true
+                    // The folder of a precompiled header can have a number that the unit could
+                    // not take: the unit is named after the path the folder has now.
+                    let newPath = directory + "/" + unitName(forOutputPath: mapping.replacing(in: candidate))
+                    if newPath != path {
+                        // The units that depend on a module name its unit, and they are not written
+                        // again: the unit of a module is found under its old name as well.
+                        let isModule = !base.hasSuffix(".o")
+                        guard (isModule ? link(path, newPath) : rename(path, newPath)) == 0 else { break }
+                        outcome.renamedUnits += 1
+                        if isModule { outcome.linkedUnits += 1 }
+                    }
+                    // The module step leaves the old name of a precompiled module as a link to the
+                    // new one. A compiler asks for the unit of the path it was given, the new one.
+                    if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) {
+                        let folder = (candidate as NSString).deletingLastPathComponent
+                        let renamed = target.hasPrefix("/") ? target : folder + "/" + target
+                        if link(newPath, directory + "/" + unitName(forOutputPath: renamed)) == 0 {
+                            outcome.linkedUnits += 1
+                        }
+                    }
+                    break
+                }
+                if !explained, mapping.pairs.contains(where: { data.range(of: Data($0.new.utf8)) != nil }) {
+                    outcome.unexplainedUnits += 1
+                }
+            }
+        }
+
+        return outcome
+    }
+
+    /// Path-like strings in a unit file that end with the given file name. The unit stores its paths
+    /// back to back, so every "/" inside the printable run before the name starts a candidate.
+    private static func outputPathCandidates(in data: Data, endingWith base: String) -> [String] {
+        let bytes = [UInt8](data)
+        let needle = Array(base.utf8)
+        var candidates: [String] = []
+        var searchStart = 0
+        while let range = data.range(of: Data(needle), in: searchStart..<bytes.count) {
+            searchStart = range.lowerBound + 1
+            var runStart = range.lowerBound
+            while runStart > 0, bytes[runStart - 1] >= 0x20, bytes[runStart - 1] < 0x7F { runStart -= 1 }
+            for index in runStart..<range.lowerBound where bytes[index] == UInt8(ascii: "/") {
+                candidates.append(String(decoding: bytes[index..<range.upperBound], as: UTF8.self))
+            }
+        }
+        return candidates
+    }
+}
