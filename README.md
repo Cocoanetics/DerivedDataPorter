@@ -67,7 +67,7 @@ deprecated `--build-system native` is not supported.
 
 | Option | Effect |
 | --- | --- |
-| `--in-place` | `<DD-B>` already exists as a copy of `<DD-A>`; only patch it |
+| `--in-place` | `<DD-B>` already exists as a copy of `<DD-A>`; only patch it. Signed programs and libraries in it may have run and are replaced by patched clones, see [Docs/How-It-Works.md](Docs/How-It-Works.md#code-signatures) |
 | `--no-source-times` | Do not align modification times in checkout B with A |
 | `--keep-logs` | Keep the build logs, which cannot be patched |
 | `--skip-modules` | Run no compiler; the first edit of a target then recompiles every target that imports it |
@@ -206,9 +206,34 @@ the new build folder then and build from nothing. `otherFolders:` takes the pair
 ## Development
 
 ```
+swift test               # the unit tests, about two seconds
 Scripts/lint.sh          # swift-format lint, strict
 Scripts/lint.sh --fix    # format in place, then lint
 ```
+
+The tests in `Tests/DerivedDataPorterTests` check the library against what the tools themselves
+compute, in three ways:
+
+- **Reference values.** `Fixtures/` holds what llbuild stored as signatures for a small build
+  and for the same build at another place, the names clang and the Swift compiler gave index
+  units, the hashes the Swift driver recorded for lists of arguments, and the names Xcode gave
+  its DerivedData folders. `Scripts/test-fixtures.py` asks the tools again and writes the files
+  anew. Run it after a change of toolchain: a difference in the files is a difference in what the
+  build systems compute, and the tests then say where `ddporter` no longer agrees with them. It
+  needs Xcode, makes two projects in `/Users/Shared/ddporter-fixtures` and removes them again,
+  together with the two folders in DerivedData that asking Xcode creates.
+- **Files the compiler writes.** Some tests compile a few lines of C or C++ in two folders of a
+  scratch folder, relocate the first folder's output and compare it, byte for byte, with what
+  the compiler, the linker and `dsymutil` made in the second: the name tables of debug
+  information, a signed program, a dSYM. Others ask a tool to read what was relocated: clang a
+  precompiled header, `llvm-cov` the coverage data of a program, the system a program that it
+  is still running from the folder. They run where `xcrun` is.
+- **Data made by hand** for everything else: byte patterns, packed strings, MessagePack, SQLite,
+  the task store, and whole relocations of a small build folder in SwiftPM's and in Xcode's
+  layout, through the library and through the built `ddporter`.
+
+Not covered by them are the module step and the folder numbers of precompiled headers, which
+need a real build; the scripts below try those.
 
 `Sample/` is the small SwiftUI app used for the measurements, `SampleHeaders/` a project with
 a prefix header. The scripts in `Scripts/` reproduce the measurements, and

@@ -123,7 +123,9 @@ public struct Relocation: Sendable {
         if !headers.folders.isEmpty || headers.unexplained > 0 { finish("headers") }
         let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping)
         finish("caches")
-        let untouched = Relocator.patchTree(at: newDerivedData, mapping: mapping, tally: tally)
+        // What was cloned just now has never run. A folder that was there already may have.
+        let untouched = Relocator.patchTree(
+            at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones)
         finish("files")
         if alignsSourceTimes {
             // Before the modules: a module is only emitted again if its sources are as they were built.
@@ -324,6 +326,7 @@ extension Relocation {
                     "\(milliseconds(patchDuration))  \(tally["patchedFiles"]) of \(tally["scannedFiles"]) files, "
                         + "\(tally["replacements"]) replacements, \(tally["patchedSymlinks"]) symlinks, "
                         + "\(tally["databases"]) SQLite databases, \(tally["resignedFiles"]) code signatures"
+                        + (tally["renewedFiles"] == 0 ? "" : " (\(tally["renewedFiles"]) in a new file)")
                         + (tally["nameTables"] == 0 ? "" : ", \(tally["nameTables"]) debug name tables")
                         + (tally["staleNameTables"] == 0
                             ? "" : " (\(tally["staleNameTables"]) more not reproducible)")

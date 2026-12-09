@@ -21,5 +21,12 @@ let package = Package(
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ]
         ),
+        .testTarget(
+            name: "DerivedDataPorterTests",
+            // The tool is run by the tests, so it is built for them.
+            dependencies: ["DerivedDataPorter", "ddporter"],
+            // What llbuild and the compilers compute themselves; Scripts/test-fixtures.py writes them.
+            resources: [.copy("Fixtures")]
+        ),
     ]
 )

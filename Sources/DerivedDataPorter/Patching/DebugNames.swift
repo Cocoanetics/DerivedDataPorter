@@ -445,10 +445,13 @@ extension DebugNames {
             guard !changed.isEmpty else { return .unchanged }
             // The number of buckets follows from the number of different hashes, and names with
             // the same hash lie in the order the compiler met them, which the table does not
-            // tell: a changed name must have had its hash to itself and have it to itself now.
-            let old = Dictionary(names.map { ($0.hash, 1) }, uniquingKeysWith: +)
-            let new = Dictionary(renewed.map { ($0.hash, 1) }, uniquingKeysWith: +)
-            guard changed.allSatisfy({ old[names[$0].hash] == 1 && new[renewed[$0].hash] == 1 }),
+            // tell. So the names that share a changed name's hash now have to be the ones that
+            // shared it before: then there are as many hashes as there were, and those names
+            // lie as they lay. Names share a hash when only upper and lower case tell them
+            // apart, as with a type `Cleanup<…>` and the function `cleanup<…>` that makes one.
+            let old = Dictionary(grouping: names.indices) { names[$0].hash }
+            let new = Dictionary(grouping: renewed.indices) { renewed[$0].hash }
+            guard changed.allSatisfy({ old[names[$0].hash] == new[renewed[$0].hash] }),
                 layout(of: names) == bytes, let result = layout(of: renewed)
             else { return .unexplained }
             return .renewed(result)

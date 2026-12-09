@@ -38,12 +38,14 @@ enum SwiftDriverRecord {
         .map(\.key)
         .sorted { $0.utf8.count > $1.utf8.count }
 
+    /// A value as the driver writes it: in quotes once a character could mean something to a
+    /// shell. An empty value has no such character and stays empty, as the driver leaves it.
     private static func shellEscaped(_ string: String) -> String {
         let safe = string.utf8.allSatisfy { byte in
             (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a)
                 || "_@%+=:,./-".utf8.contains(byte)
         }
-        if safe && !string.isEmpty { return string }
+        if safe { return string }
         return "'" + string.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 

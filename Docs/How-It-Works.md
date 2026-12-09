@@ -154,6 +154,22 @@ size, so `ddporter` recomputes the hashes of every Mach-O file it patched, in pl
 made with a real identity additionally signs the table, which cannot be redone without the
 identity; the build signs such products again.
 
+The system remembers the signature of a program or library it has run or loaded, and it
+remembers it for the file, not for the path. Bytes that change in that same file no longer hash
+to what the system remembers, even with the table in the file redone, and the program is ended
+the next time it is started (`Killed: 9`, in the crash report "Code Signature Invalid"): every
+time while an earlier start of it still runs, now and then after that. A clone is a file of its
+own that has never run, so a relocation writes into the files it has cloned. With `--in-place`
+the folder was there before, and what is in it may have run. There a signed file that has to be
+patched is replaced by a clone of itself first, and the clone is patched. It has the name, the
+permissions and the times of the file it replaces, its folder keeps its time, and a program
+that still runs keeps the file it was started from.
+
+The system also ends a process that reads a changed page of such a file through a memory
+mapping, which is how `ddporter` searches files. It maps them so that it is given the bytes as
+they are (`MAP_RESILIENT_CODESIGN`), and `check` reads a folder whose programs somebody else
+changed where they lie.
+
 A signature can cover more than the pages. `swift build` signs a test bundle itself, with its
 resources sealed, and the signature then holds a hash of the bundle's `Info.plist`. For a root
 package that file names the checkout folder, as the bundle identifier
@@ -201,8 +217,11 @@ a dSYM `__apple_types` also keeps a hash of each qualified name, which is correc
 difference.
 
 A table that cannot be laid out again stays as it is and is counted as not reproducible: one
-in 64-bit DWARF or with more than 127 kinds of entries, a changed name that shares its hash with
-another, and in `__debug_names`, whose hash ignores case, a changed name that is not ASCII. Not
+in 64-bit DWARF or with more than 127 kinds of entries, changed names that shared a hash and no
+longer do or that come to share one, and in `__debug_names`, whose hash ignores case, a changed
+name that is not ASCII. Names that share a hash before and after move together: a type
+`Cleanup<(lambda at …)>` and the function `cleanup<(lambda at …)>` that makes one differ in case
+only, which that hash ignores. Not
 noticed is a type of a dSYM that is declared inside something whose name holds a path: its own
 name did not change, its qualified one did. Nothing but the lookup by name depends on these
 tables.
@@ -213,13 +232,14 @@ A file compiled with code coverage lists its source files in the section `__llvm
 compressed with zlib, where no search finds a path. Each function record in `__llvm_covfun`
 names its list by a hash of the list's bytes. Linking keeps the lists of all object files, so a
 test binary has thousands. `ddporter` writes each list again with the new paths, in the room the
-old one has, in the first of three ways that fits:
+old one has, in the first of these ways that fits:
 
 1. As the compiler writes it.
 2. With the names relative to a directory. The first entry of a list is a directory that a
    reader joins relative names to; the compiler puts its working directory there and writes
    every name in full.
-3. Not compressed.
+3. Not compressed, with the names in full and then relative to a directory. A list of one or
+   two sources hardly compresses at all, and written out it can be the smaller one.
 
 Room that is left is filled with zeros, which a reader skips, and every function record gets
 the hash of its list as it is now. In SwiftMCP, whose two checkouts differ in one digit, 8,498
