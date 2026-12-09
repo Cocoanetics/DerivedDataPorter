@@ -396,9 +396,10 @@ extension Relocation {
                         "        old paths until they are compiled again.",
                     ]
                 }
-                if tally["coveragePlainNames"] > 0 {
+                let plainNames = tally["coveragePlainNames"]
+                if plainNames > 0 {
                     lines += [
-                        "  note: \(tally["coveragePlainNames"]) files hold the names of functions uncompressed. They keep the old",
+                        "  note: \(plainNames) files hold the names of functions uncompressed. They keep the old",
                         "        paths, which a profile finds the functions by, and are among the leftovers.",
                     ]
                 }

@@ -73,8 +73,9 @@ func makeDatabase(at path: String, _ statements: String) throws {
 }
 
 /// Runs a tool and waits for it; the test fails if the tool does.
-func run(_ tool: String, _ arguments: [String], in directory: String? = nil, environment: [String: String] = [:]) throws
-{
+func run(
+    _ tool: String, _ arguments: [String], in directory: String? = nil, environment: [String: String] = [:]
+) throws {
     let result = try output(of: tool, arguments, in: directory, environment: environment)
     try #require(result.status == 0, "\(tool) \(arguments.joined(separator: " "))\n\(result.errors)")
 }

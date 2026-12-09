@@ -93,7 +93,8 @@ enum Relocator {
             }
         }
         for link in listing.symlinks {
-            if (try? FilePatcher.patch(symlinkAt: link, mapping: mapping)) == true { tally.add("patchedSymlinks") }
+            let isPatched = (try? FilePatcher.patch(symlinkAt: link, mapping: mapping)) == true
+            if isPatched { tally.add("patchedSymlinks") }
         }
         tally.add("scannedFiles", files.count)
         var untouched: [String: FileStamp] = [:]

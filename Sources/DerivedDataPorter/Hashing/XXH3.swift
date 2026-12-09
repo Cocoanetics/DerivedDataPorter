@@ -45,12 +45,12 @@ enum XXH3 {
             return avalanche64(combined ^ flip)
         case 4...8:
             let flip = key(8) ^ key(16)
-            var h = (in32(length - 4) &+ (in32(0) << 32)) ^ flip
-            h ^= rotl(h, 49) ^ rotl(h, 24)
-            h = h &* primeMX2
-            h ^= (h >> 35) &+ len
-            h = h &* primeMX2
-            return h ^ (h >> 28)
+            var mixed = (in32(length - 4) &+ (in32(0) << 32)) ^ flip
+            mixed ^= rotl(mixed, 49) ^ rotl(mixed, 24)
+            mixed = mixed &* primeMX2
+            mixed ^= (mixed >> 35) &+ len
+            mixed = mixed &* primeMX2
+            return mixed ^ (mixed >> 28)
         case 9...16:
             let low = in64(0) ^ (key(24) ^ key(32))
             let high = in64(length - 8) ^ (key(40) ^ key(48))
@@ -121,8 +121,8 @@ enum XXH3 {
 
     private static func rotl(_ value: UInt64, _ count: UInt64) -> UInt64 { (value << count) | (value >> (64 - count)) }
 
-    private static func fold(_ a: UInt64, _ b: UInt64) -> UInt64 {
-        let product = a.multipliedFullWidth(by: b)
+    private static func fold(_ left: UInt64, _ right: UInt64) -> UInt64 {
+        let product = left.multipliedFullWidth(by: right)
         return product.low ^ product.high
     }
 
@@ -133,18 +133,18 @@ enum XXH3 {
     }
 
     private static func avalanche(_ value: UInt64) -> UInt64 {
-        var h = value
-        h ^= h >> 37
-        h = h &* primeMX1
-        return h ^ (h >> 32)
+        var mixed = value
+        mixed ^= mixed >> 37
+        mixed = mixed &* primeMX1
+        return mixed ^ (mixed >> 32)
     }
 
     private static func avalanche64(_ value: UInt64) -> UInt64 {
-        var h = value
-        h ^= h >> 33
-        h = h &* prime64No2
-        h ^= h >> 29
-        h = h &* prime64No3
-        return h ^ (h >> 32)
+        var mixed = value
+        mixed ^= mixed >> 33
+        mixed = mixed &* prime64No2
+        mixed ^= mixed >> 29
+        mixed = mixed &* prime64No3
+        return mixed ^ (mixed >> 32)
     }
 }
