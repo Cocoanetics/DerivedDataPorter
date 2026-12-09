@@ -217,6 +217,16 @@ from nothing at the same place, and `Scripts/audit/builds.sh` then builds in bot
 `Scripts/trial-xcode-app.sh` opens one in Xcode.app. [Docs/Results.md](Docs/Results.md) has
 what they found.
 
+## Acknowledgements
+
+The formulas `ddporter` evaluates were read from the open sources of Swift Build, llbuild,
+SwiftPM, the Swift driver and compiler, and LLVM. Three files hold more than a formula:
+`SwiftDriverOptions.swift` is a table generated from the Swift driver's list of options,
+`LLVMHash.swift` follows LLVM's `ADT/Hashing.h`, and `XXH3.swift` implements Yann Collet's
+XXH3. The Swift projects are under the Apache License 2.0 with Runtime Library Exception, LLVM
+under the Apache License 2.0 with LLVM Exceptions, and xxHash, the reference implementation of
+XXH3, under the BSD 2-Clause License.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
