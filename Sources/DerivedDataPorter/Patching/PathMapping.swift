@@ -1,0 +1,360 @@
+import Foundation
+
+/// One byte pattern to find and its same-length replacement.
+struct BytePattern: Sendable {
+    /// Where an occurrence counts.
+    enum Context: Sendable, Equatable {
+        case anywhere
+        /// Only as the beginning of a MessagePack string or binary value, i.e. right after its
+        /// length header. Used for short patterns that would match too much anywhere else.
+        case startOfPackedValue
+        /// Only where the path ends: at the end of the data, before a separator, or as a whole
+        /// MessagePack value. Used for a folder whose name could begin a sibling's name.
+        case wholePath
+        /// Only as the beginning of a C string, directly or after one of these beginnings, and only
+        /// where the string goes on to name something in one of these folders: the end of a path
+        /// that is written relative to a folder above it.
+        case relativePath(after: [[UInt8]], inside: [String])
+    }
+
+    let old: [UInt8]
+    let new: [UInt8]
+    var context = Context.anywhere
+
+    /// Whether the occurrence at `offset` of `bytes` is one to replace. `reversed` is true where a
+    /// replacement is undone: what was looked up in the file system when it was made is not looked
+    /// up again.
+    func accepts(_ bytes: UnsafeRawBufferPointer, at offset: Int, reversed: Bool = false) -> Bool {
+        switch context {
+        case .anywhere:
+            return true
+        case .startOfPackedValue:
+            guard let length = Self.packedLength(endingBefore: offset, in: bytes) else { return false }
+            return length >= old.count
+        case .wholePath:
+            let end = offset + old.count
+            // "/" continues the path; the others end a path in text, JSON, plists and C strings.
+            if end == bytes.count || Self.pathTerminators.contains(bytes[end]) { return true }
+            return Self.packedLength(endingBefore: offset, in: bytes) == old.count
+        case .relativePath(let beginnings, let folders):
+            let begins = beginnings.contains { beginning in
+                let start = offset - beginning.count
+                guard start == 0 || (start > 0 && bytes[start - 1] == 0) else { return false }
+                return zip(beginning, bytes[start..<offset]).allSatisfy { $0 == $1 }
+            }
+            guard begins, !reversed else { return begins }
+            // A source folder can have the name of the moved folder, as in `App/App/Main.swift`,
+            // and is written the same way relative to the checkout. What tells the two apart is
+            // whether the rest of the string names something in the moved folder.
+            let rest = bytes[(offset + old.count)...].prefix(Self.longestPath + 1).prefix { $0 != 0 }
+            guard rest.count <= Self.longestPath else { return false }
+            return folders.contains { folder in
+                let path = Array(folder.utf8) + [UInt8(ascii: "/")] + rest + [0]
+                return path.withUnsafeBytes { access($0.bindMemory(to: CChar.self).baseAddress, F_OK) == 0 }
+            }
+        }
+    }
+
+    private static let longestPath = Int(PATH_MAX)
+
+    private static let pathTerminators: Set<UInt8> = Set("/\\\"'<\n\0 :;,)".utf8)
+
+    /// The length a MessagePack string or binary header right before `offset` announces, if there is one.
+    private static func packedLength(endingBefore offset: Int, in bytes: UnsafeRawBufferPointer) -> Int? {
+        guard offset >= 1 else { return nil }
+        let previous = bytes[offset - 1]
+        // fixstr: 101xxxxx, the low five bits are the length.
+        if previous & 0xe0 == 0xa0 { return Int(previous & 0x1f) }
+        // str 8 (0xd9) and bin 8 (0xc4): one length byte follows the marker.
+        if offset >= 2, bytes[offset - 2] == 0xd9 || bytes[offset - 2] == 0xc4 { return Int(previous) }
+        return nil
+    }
+
+    /// Replaces the accepted occurrences in `bytes`; returns how many there were.
+    @discardableResult
+    func apply(to bytes: inout [UInt8], reversed: Bool = false) -> Int {
+        let (from, to) = reversed ? (new, old) : (old, new)
+        return bytes.replaceOccurrences(of: from, with: to) { accepts($0, at: $1, reversed: reversed) }
+    }
+}
+
+extension PathMapping {
+    /// A replacement that changes the length. It is made in text and in values that carry their
+    /// own length, which is written anew; never in a file as bytes.
+    struct Resizing: Sendable {
+        let old: [UInt8]
+        let new: [UInt8]
+
+        /// Replaces the occurrences that no digit follows: both ends are a number. Returns how
+        /// many there were.
+        @discardableResult
+        func apply(to bytes: inout [UInt8], reversed: Bool = false) -> Int {
+            let (from, to) = reversed ? (new, old) : (old, new)
+            return bytes.replaceOccurrences(of: from, resizingWith: to) { buffer, offset in
+                let end = offset + from.count
+                return end == buffer.count || !(UInt8(ascii: "0")...UInt8(ascii: "9")).contains(buffer[end])
+            }
+        }
+    }
+}
+
+/// Why a relocation could not be done.
+public struct PorterError: Error, CustomStringConvertible, Sendable {
+    public let description: String
+    init(_ description: String) { self.description = description }
+}
+
+/// The set of path prefixes that move, e.g. worktree A → worktree B and DerivedData A → DerivedData B.
+struct PathMapping: Sendable {
+    struct Pair: Sendable {
+        let old: String
+        let new: String
+    }
+
+    let pairs: [Pair]
+    /// Folders above the worktree that differ, replaced only where a path ends with them.
+    let ancestors: [Pair]
+    /// The checkout folder's old and new name followed by ".", the start of bundle identifiers.
+    let identifierPrefix: Pair?
+    /// The moved folders as they are written relative to a folder above them.
+    let relativePatterns: [BytePattern]
+    /// Byte patterns, longest first so that a path nested in another is replaced as a whole.
+    let patterns: [BytePattern]
+    /// The hashes of moved paths that occur in file names, once the build folder has been read.
+    var hashes = PathHashes()
+    /// The hashes in the names of custom tasks, old and new, once they have been recomputed.
+    var taskHashes: [BytePattern] = []
+    /// The numbered folders of precompiled headers, old and new, once the numbers have been
+    /// recomputed: those whose number kept its length…
+    var folderNumbers: [BytePattern] = []
+    /// …and those whose number has another length, which no binary file can take.
+    var resizedFolders: [Resizing] = []
+    /// Everything that is replaced as bytes wherever it stands.
+    var bytePatterns: [BytePattern] { patterns + folderNumbers }
+    /// The pairs as bytes, longest first, for replacing in strings in either direction.
+    private let oldToNew: [(from: [UInt8], to: [UInt8])]
+    private let newToOld: [(from: [UInt8], to: [UInt8])]
+    private let identifierBytes: (from: [UInt8], to: [UInt8])?
+
+    /// Replacements for the checkout folder's name where it occurs on its own.
+    ///
+    /// When the root project is a Swift package, Xcode takes the folder name as the package
+    /// identity and builds target identifiers (`PACKAGE-PRODUCT:<folder>_<product>`), bundle
+    /// identifiers (`<folder>.<target>`) and the output folder of build tool plugins
+    /// (`<folder>.output`) from it. The name is only replaced in those contexts, because a bare
+    /// folder name such as "App" would match far too much.
+    static func packageIdentityPairs(oldFolder: String, newFolder: String) -> [Pair] {
+        guard oldFolder != newFolder, oldFolder.utf8.count == newFolder.utf8.count else { return [] }
+        let contexts: [(prefix: String, suffix: String)] = [
+            ("PACKAGE:", ""), ("PACKAGE-PRODUCT:", "_"), ("PACKAGE-TARGET:", ""), ("PACKAGE-RESOURCE:", ""),
+            ("IDENTIFIER\":\"", "."), ("--bundle-identifier\",\"", "."),
+            ("<string>", "."), ("<string>", "</string>"),
+        ]
+        // Folders named after the package's identity, which is the folder name in lowercase.
+        let identityContexts: [(prefix: String, suffix: String)] = [
+            ("/" + pluginOutputParent + "/", pluginOutputSuffix), ("/" + swiftBuildPluginOutputs + "/", "/"),
+        ]
+        return contexts.map { Pair(old: $0.prefix + oldFolder + $0.suffix, new: $0.prefix + newFolder + $0.suffix) }
+            + identityContexts.map {
+                Pair(
+                    old: $0.prefix + oldFolder.lowercased() + $0.suffix,
+                    new: $0.prefix + newFolder.lowercased() + $0.suffix)
+            }
+    }
+
+    /// Whether a folder name is unlikely to occur anywhere but as that folder's name: long enough
+    /// and numbered, like `MissionControl-agent-07`. Such a name can be replaced wherever it stands.
+    static func isDistinctive(_ folder: String) -> Bool {
+        folder.utf8.count >= 10 && folder.contains(where: \.isNumber) && folder.contains(where: \.isLetter)
+    }
+
+    /// Replacements for a distinctive checkout folder name in every spelling the build systems
+    /// derive from it: as it is, lowercased (the package identity), and with everything but
+    /// letters, digits and `_` turned into `_` (the Swift package name and C identifiers).
+    ///
+    /// This covers what `packageIdentityPairs` cannot: the package name inside compiled modules.
+    static func distinctiveNamePairs(oldFolder: String, newFolder: String) -> [Pair] {
+        guard oldFolder != newFolder, oldFolder.utf8.count == newFolder.utf8.count,
+            isDistinctive(oldFolder), isDistinctive(newFolder)
+        else { return [] }
+        func mangled(_ name: String) -> String {
+            String(name.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") ? $0 : "_" })
+        }
+        let spellings: [(String) -> String] = [
+            { $0 }, { $0.lowercased() }, mangled, { mangled($0.lowercased()) },
+        ]
+        var seen: Set<String> = []
+        return spellings.compactMap { spell in
+            let pair = Pair(old: spell(oldFolder), new: spell(newFolder))
+            guard pair.old != pair.new, pair.old.utf8.count == pair.new.utf8.count, seen.insert(pair.old).inserted
+            else { return nil }
+            return pair
+        }
+    }
+
+    /// Under Xcode the build tool plugins of a root package write to
+    /// `<pluginOutputParent>/<identity>.output`, under `swift build` to
+    /// `<swiftBuildPluginOutputs>/<identity>`.
+    static let pluginOutputParent = "BuildToolPluginIntermediates"
+    static let pluginOutputSuffix = ".output"
+    static let swiftBuildPluginOutputs = "plugins/outputs"
+
+    /// Patterns that only find the given paths, in both spellings, for searching without replacing.
+    static func patterns(finding paths: [String]) -> [BytePattern] {
+        paths.flatMap { path in
+            [path, path.replacingOccurrences(of: "/", with: "\\/")].map {
+                BytePattern(old: Array($0.utf8), new: Array($0.utf8))
+            }
+        }
+    }
+
+    /// The folders above two worktrees that differ while everything below them has the same name:
+    /// `/pool/a/App` and `/pool/b/App` give `/pool/a` → `/pool/b`. Some build systems name such a
+    /// folder on its own, e.g. `swift build` as the working directory of its compile tasks.
+    static func ancestorPairs(oldWorktree: String, newWorktree: String) -> [Pair] {
+        var old = oldWorktree.split(separator: "/"), new = newWorktree.split(separator: "/")
+        var result: [Pair] = []
+        while let oldLast = old.popLast(), let newLast = new.popLast(), oldLast == newLast, old != new {
+            let pair = Pair(old: "/" + old.joined(separator: "/"), new: "/" + new.joined(separator: "/"))
+            guard pair.old.utf8.count == pair.new.utf8.count else { break }
+            result.append(pair)
+        }
+        return result
+    }
+
+    /// A moved folder as it is written relative to a folder above it.
+    ///
+    /// Clang and the Swift compiler shorten the paths in the file table of debug information:
+    /// what a source file's path has in common with the working directory becomes the directory,
+    /// the rest the file name. A package that is checked out into `/pool/scratch/a` and compiled
+    /// from `/pool/slots/App` is recorded as `scratch/a/checkouts/…` in `/pool`. The absolute path
+    /// does not occur then, so the part from the first differing folder on is replaced, where it
+    /// starts a string or follows the unchanged folders before it and the string names something
+    /// that is in the folder, at its old or at its new place.
+    static func relativePattern(for pair: Pair) -> BytePattern? {
+        let old = pair.old.split(separator: "/"), new = pair.new.split(separator: "/")
+        // With nothing in common but the root the compilers keep the absolute path.
+        let first = zip(old, new).prefix { $0 == $1 }.count
+        guard first >= 1, first < old.count, first < new.count else { return nil }
+        let oldEnd = old[first...].joined(separator: "/") + "/", newEnd = new[first...].joined(separator: "/") + "/"
+        guard oldEnd.utf8.count == newEnd.utf8.count else { return nil }
+        let beginnings = (1...first).map { Array(old[$0..<first].map { $0 + "/" }.joined().utf8) }
+        return BytePattern(
+            old: Array(oldEnd.utf8), new: Array(newEnd.utf8),
+            context: .relativePath(after: beginnings, inside: [pair.old, pair.new]))
+    }
+
+    init(pairs: [Pair], ancestors: [Pair] = [], oldFolder: String? = nil, newFolder: String? = nil) throws {
+        var patterns: [BytePattern] = []
+        self.ancestors = ancestors
+        for pair in ancestors {
+            patterns.append(BytePattern(old: Array(pair.old.utf8), new: Array(pair.new.utf8), context: .wholePath))
+            let escapedOld = pair.old.replacingOccurrences(of: "/", with: "\\/")
+            let escapedNew = pair.new.replacingOccurrences(of: "/", with: "\\/")
+            patterns.append(BytePattern(old: Array(escapedOld.utf8), new: Array(escapedNew.utf8), context: .wholePath))
+        }
+        var identifierPrefix: Pair?
+        if let oldFolder, let newFolder, oldFolder != newFolder, oldFolder.utf8.count == newFolder.utf8.count {
+            // In binary files a bundle identifier is a length-prefixed value of its own.
+            let prefix = Pair(old: oldFolder + ".", new: newFolder + ".")
+            patterns.append(
+                BytePattern(old: Array(prefix.old.utf8), new: Array(prefix.new.utf8), context: .startOfPackedValue))
+            identifierPrefix = prefix
+        }
+        self.identifierPrefix = identifierPrefix
+        for pair in pairs where pair.old != pair.new {
+            guard pair.old.utf8.count == pair.new.utf8.count else {
+                throw PorterError(
+                    """
+                    Paths must have the same length in bytes, because they are patched inside binary files:
+                      \(pair.old) (\(pair.old.utf8.count))
+                      \(pair.new) (\(pair.new.utf8.count))
+                    """)
+            }
+            patterns.append(BytePattern(old: Array(pair.old.utf8), new: Array(pair.new.utf8)))
+            // JSONEncoder writes "/" as "\/", so the same path also occurs in that spelling.
+            let escapedOld = pair.old.replacingOccurrences(of: "/", with: "\\/")
+            let escapedNew = pair.new.replacingOccurrences(of: "/", with: "\\/")
+            patterns.append(BytePattern(old: Array(escapedOld.utf8), new: Array(escapedNew.utf8)))
+        }
+        // After the others: a spelling that the patterns so far already turn into the new one,
+        // as a distinctive folder name does, needs no search of its own.
+        var relativePatterns: [BytePattern] = []
+        for pair in pairs where pair.old != pair.new && pair.old.hasPrefix("/") {
+            guard let pattern = Self.relativePattern(for: pair) else { continue }
+            var probe = pattern.old
+            for other in patterns where other.context == .anywhere { other.apply(to: &probe) }
+            if probe != pattern.new, !relativePatterns.contains(where: { $0.old == pattern.old }) {
+                relativePatterns.append(pattern)
+            }
+        }
+        self.relativePatterns = relativePatterns
+        patterns += relativePatterns
+        self.pairs = pairs
+        let bytePairs = pairs.filter { $0.old != $0.new }.map { (from: Array($0.old.utf8), to: Array($0.new.utf8)) }
+        oldToNew = bytePairs.sorted { $0.from.count > $1.from.count }
+        newToOld = bytePairs.map { (from: $0.to, to: $0.from) }.sorted { $0.from.count > $1.from.count }
+        identifierBytes = identifierPrefix.map { (from: Array($0.old.utf8), to: Array($0.new.utf8)) }
+        self.patterns = patterns.sorted { $0.old.count > $1.old.count }
+    }
+
+    func replacing(in string: String) -> String { replacing(in: string, reversed: false) }
+
+    /// The inverse of `replacing(in:)`.
+    func reversing(in string: String) -> String { replacing(in: string, reversed: true) }
+
+    /// Replaces on the UTF-8 bytes, because this runs once per argument of every task of a build.
+    private func replacing(in string: String, reversed: Bool) -> String {
+        var bytes = Array(string.utf8)
+        var changed = false
+        for pair in reversed ? newToOld : oldToNew where bytes.replaceOccurrences(of: pair.from, with: pair.to) > 0 {
+            changed = true
+        }
+        if let prefix = identifierBytes {
+            let (from, to) = reversed ? (prefix.to, prefix.from) : (prefix.from, prefix.to)
+            if bytes.starts(with: from) {
+                bytes.replaceSubrange(0..<from.count, with: to)
+                changed = true
+            }
+        }
+        if !ancestors.isEmpty {
+            for pattern in patterns where pattern.context == .wholePath {
+                let before = bytes
+                pattern.apply(to: &bytes, reversed: reversed)
+                if bytes != before { changed = true }
+            }
+        }
+        if hashes.apply(to: &bytes, reversed: reversed) > 0 { changed = true }
+        for pattern in taskHashes + folderNumbers where pattern.apply(to: &bytes, reversed: reversed) > 0 {
+            changed = true
+        }
+        for folder in resizedFolders where folder.apply(to: &bytes, reversed: reversed) > 0 { changed = true }
+        return changed ? String(decoding: bytes, as: UTF8.self) : string
+    }
+}
+
+extension PathMapping {
+    /// The inverse replacement on raw bytes, as far as it keeps their length.
+    func reversing(_ bytes: [UInt8]) -> [UInt8] {
+        var result = bytes
+        for pattern in patterns { pattern.apply(to: &result, reversed: true) }
+        hashes.apply(to: &result, reversed: true)
+        for pattern in taskHashes + folderNumbers { pattern.apply(to: &result, reversed: true) }
+        return result
+    }
+
+    /// The inverse replacement on the bytes of one value, which may change their number.
+    func reversing(value bytes: [UInt8]) -> [UInt8] {
+        var result = reversing(bytes)
+        for folder in resizedFolders { folder.apply(to: &result, reversed: true) }
+        return result
+    }
+}
+
+/// Resolves a path to its canonical absolute form without a trailing slash.
+func canonicalPath(_ path: String) -> String {
+    let url = URL(fileURLWithPath: path).standardizedFileURL
+    guard let resolved = realpath(url.path, nil) else { return url.path }
+    defer { free(resolved) }
+    return String(cString: resolved)
+}

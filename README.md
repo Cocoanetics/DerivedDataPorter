@@ -1,0 +1,222 @@
+# DerivedDataPorter
+
+`ddporter` makes the Xcode build data of one checkout usable from another. It clones a
+DerivedData folder copy-on-write and rewrites every path, signature and hash that ties it to
+its origin, so that a new git worktree starts with an incremental build and a warm index
+instead of a clean build.
+
+| MissionControl (1,015 Swift files, ten package dependencies) | `swift build` | `xcodebuild` |
+| --- | --- | --- |
+| Build from nothing | 223 s | 198 s |
+| `ddporter relocate`, once for both | 63 s | |
+| First build in the new checkout | 24 s | 34 s |
+| Every build after it, as in the original checkout | 9 s | 24 s |
+| First edit of a function body, new checkout / original | 16 s / 17 s | 27 s / 29 s |
+
+The first `swift build` compiles and links nothing. Of its 24 s, 10 s are SwiftPM compiling the
+package manifests, which it does for every folder and shell environment it has not built in, in
+the original checkout as well, and 5 s are planning the build. The first Xcode build compiled
+nothing either in this run and in one later relocation; in three others it compiled one or two
+package dependencies again, which took 3 s more. [Docs/How-It-Works.md](Docs/How-It-Works.md)
+says why.
+
+Tested with Xcode 27.2 on eight projects, see [Docs/Results.md](Docs/Results.md). This is an
+experiment, not a supported tool: it relies on undocumented formats, and it reports what it
+cannot reproduce rather than guessing.
+
+## Requirements
+
+- macOS 14 or later, APFS (other file systems work, but copy instead of clone).
+- **Equal path lengths.** The new checkout path must be exactly as long as the old one, and
+  the same holds for the two build folders. Paths are replaced inside binary files.
+- **Checkout folder names that can be told apart from code.** For a root Swift package the
+  folder name is its identity and its Swift package name, which is compiled into its modules.
+  Use numbered slots of equal length, seed included (`pool/App-agent-01`, `pool/App-agent-02`:
+  at least ten bytes, with a letter and a digit), or the same name under different parents
+  (`pool/a/App`, `pool/b/App`). With names like `main` and `wt1` the package's own Swift
+  targets compile again. The build folder may be inside the checkout (`<checkout>/.build`) or
+  anywhere else.
+- **The toolchain that built the folder.** One step runs the Swift compiler named in the build
+  records, see [Docs/Modules.md](Docs/Modules.md).
+
+## Build
+
+```
+swift build -c release
+```
+
+## Usage
+
+```
+ddporter relocate --from-worktree <A> --to-worktree <B> \
+                  --from-derived-data <DD-A> --to-derived-data <DD-B>
+```
+
+`<DD-B>` must not exist yet.
+
+For `swift build` and `swift test` the build folder is the scratch folder (`.build`, or what
+`--scratch-path` names), and the options can be spelled accordingly:
+
+```
+ddporter relocate --from-worktree <A> --to-worktree <B> \
+                  --from-scratch-path <A>/.build --to-scratch-path <B>/.build
+```
+
+Both use the same build engine since Swift 6.4 made it the default for `swift build`. The
+deprecated `--build-system native` is not supported.
+
+| Option | Effect |
+| --- | --- |
+| `--in-place` | `<DD-B>` already exists as a copy of `<DD-A>`; only patch it |
+| `--no-source-times` | Do not align modification times in checkout B with A |
+| `--keep-logs` | Keep the build logs, which cannot be patched |
+| `--skip-modules` | Run no compiler; the first edit of a target then recompiles every target that imports it |
+| `--from-other <path>` `--to-other <path>` | One more path the build folder names that differs for the new checkout, such as the second folder Xcode.app keeps for a package, see [Docs/Index.md](Docs/Index.md). Repeatable |
+
+The command prints what it did, here for a package that was built and tested with code
+coverage:
+
+```
+clone        386 ms
+patch        13361 ms  9065 of 27884 files, 2071352 replacements, 0 symlinks, 1 SQLite databases, 14 code signatures, 13 debug name tables
+signatures   5762 rule signatures recomputed; not reproducible: 7 info-plist-processor
+swift driver 73 build records rehashed
+modules      6 of 73 Swift modules emitted again, 0 unchanged, 66 precompiled modules renamed; not needed: 60 of dependencies, 7 that no target imports
+plugins      5 compile records rehashed, 2 build commands renamed
+index        138 units renamed, 200 further names of module units, 0 not re-derivable, 0 derived databases and 2164 of 2164 cached modules dropped
+directories  4230 modification times restored
+source times 486 aligned, 1 differing, 0 only in new worktree, git index refreshed
+leftovers    0 files still mention an old path
+coverage     14073 lists of source files rewritten in 1680 files; 3 profiles left as they are
+  note: differs: .swiftpm/xcode/package.xcworkspace/xcuserdata/…/UserInterfaceState.xcuserstate
+timing       caches 380 ms, files 7011 ms, source times 169 ms, plugins 274 ms, signatures 709 ms, swift driver 157 ms, modules: planning 2157 ms, modules: emitting 1662 ms, modules: placing 208 ms, index 321 ms, directories 243 ms, leftovers 1356 ms
+total        15103 ms
+```
+
+"Not reproducible" means a stored value could not be explained by a known formula. It is left
+unchanged and the affected task runs again. Modules the module step left alone are listed with a
+reason, see [Docs/Modules.md](Docs/Modules.md).
+
+A file of the new checkout that differs from the original keeps its time, is named in a note
+and is what the next build compiles. Two rows appear only where they apply:
+
+- `coverage`, for a folder that was built with code coverage. Coverage data lists source files
+  in compressed form; the lists are written again with the new paths, so that a coverage
+  report names the files where they are now. Profiles of test runs are left as they are and
+  keep fitting. Functions that are private to a file keep the old path in front of their name
+  in listings by function, until the file is compiled again.
+- `headers`, for a project with a prefix header: the folders of its precompiled forms get the
+  numbers of the new place.
+
+[Docs/How-It-Works.md](Docs/How-It-Works.md) describes both.
+
+The first build in the new checkout plans the build once more and runs a few tasks that write
+nothing new. [Docs/How-It-Works.md](Docs/How-It-Works.md) says what those tasks are, and what
+`swift build` does on its own whenever its environment changes.
+[Seeding a worktree](#seeding-a-worktree) keeps that build away from whoever uses the checkout
+first.
+
+Other commands: `ddporter check --path <old path> … <folder>` lists files that still mention a
+path, also where a precompiled module packs it; `ddporter unit-name <output path>` prints an
+index-store unit name; and `ddporter xcode-suffix <path>` prints the letters that end the name
+of the folder Xcode.app keeps for a project, so that a relocated folder can be put where Xcode
+will look for it.
+
+`relocate` changes modification times of files and directories in checkout B (unless
+`--no-source-times`): everything identical to A gets A's times, and git's index in B is
+refreshed so that git does not take those files for modified.
+
+## Seeding a worktree
+
+Three steps give a new worktree a build folder that behaves like one it built itself:
+
+1. Keep one checkout as the seed. It is built completely, with the commands the worktrees will
+   use, and nothing builds in it while it is copied.
+2. `ddporter relocate` from the seed to the new worktree.
+3. Build once in the new worktree, with those commands, before anyone works in it.
+
+Step 3 is an incremental build. It makes the plan for the new place and compiles what the
+worktree's sources differ in from the seed's. The build after it starts as it does in a checkout
+that compiled everything itself. MissionControl, with one file edited and one added since the
+seed was built:
+
+| | `swift build --build-tests` | `xcodebuild` |
+| --- | --- | --- |
+| Step 2 | 63 s, once for both | |
+| Step 3 | 103 s | 51 s |
+| The same change built in the seed, for comparison | 76 s | 51 s |
+| The next build in the worktree, nothing to do | 9.4 s | 24.3 s |
+| The next build in the seed, nothing to do | 9.0 s | 24.4 s |
+
+With equal sources step 3 takes 24 s and 34 s, the first build of the table at the top. From
+nothing the two builds take 223 s and 198 s.
+
+- Every kind of build has a plan of its own: `swift build`, `swift build --build-tests`,
+  `swift test` and each Xcode scheme. Run each kind the worktree will see.
+  `swift test --skip-build` builds nothing.
+- The build folder is copied whole. A file in it by which another tool remembers that the folder
+  was built is in the copy as well.
+
+[Docs/Results.md](Docs/Results.md) has what step 3 compiled.
+
+## As a library
+
+The package also offers everything the command does as a library, `DerivedDataPorter`, which
+depends on nothing but the system (Foundation, CryptoKit, SQLite):
+
+```swift
+.package(url: "<this repository>", branch: "main")
+// target dependency: .product(name: "DerivedDataPorter", package: "DerivedDataPorter")
+```
+
+```swift
+import DerivedDataPorter
+
+let report = try Relocation(
+    oldWorktree: seed, newWorktree: checkout,
+    oldBuildFolder: seed + "/.build", newBuildFolder: checkout + "/.build"
+).run()
+
+report.isComplete           // no file mentions an old path any more
+report.tasksThatRunAgain    // ["info-plist-processor": 7], by tool
+print(report.summary)       // the table the command prints
+```
+
+`run()` blocks and uses all cores, so call it off the main actor. It throws a `PorterError`
+when the paths differ in length, the destination exists or the folder cannot be copied; remove
+the new build folder then and build from nothing. `otherFolders:` takes the pairs of
+`--from-other` and `--to-other`. `BuildFolder.files(in:mentioning:)` is the `check` command,
+`BuildFolder.xcodeFolderSuffix(forPath:)` the `xcode-suffix` command.
+
+## Documentation
+
+| | |
+| --- | --- |
+| [How it works](Docs/How-It-Works.md) | The steps of a relocation and why each exists |
+| [Signatures](Docs/Signatures.md) | The hashes the build system derives from paths |
+| [Modules](Docs/Modules.md) | Module names, the module step, the compilation cache alternative |
+| [Index](Docs/Index.md) | Index store, IndexStoreDB, sourcekit-lsp, Xcode.app |
+| [Results](Docs/Results.md) | Measurements, an audit against builds from nothing, and what is untested |
+| [Investigation notes](Docs/Investigation-Notes.md) | Pitfalls and techniques |
+
+## Development
+
+```
+Scripts/lint.sh          # swift-format lint, strict
+Scripts/lint.sh --fix    # format in place, then lint
+```
+
+`Sample/` is the small SwiftUI app used for the measurements, `SampleHeaders/` a project with
+a prefix header. The scripts in `Scripts/` reproduce the measurements, and
+[Docs/Results.md](Docs/Results.md) names the one behind each table; they contain the paths of
+the machine they were written on.
+
+`Scripts/audit/audit.sh` compares a relocated build folder, file by file, with two builds made
+from nothing at the same place, and `Scripts/audit/builds.sh` then builds in both.
+`Scripts/trial-coverage.sh` makes coverage reports from a relocated folder, and
+`Scripts/trial-xcode-app.sh` opens one in Xcode.app. [Docs/Results.md](Docs/Results.md) has
+what they found.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

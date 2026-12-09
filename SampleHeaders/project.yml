@@ -1,0 +1,36 @@
+name: SampleHeaders
+options:
+  bundleIdPrefix: com.example.porter
+  deploymentTarget:
+    macOS: "14.0"
+targets:
+  # Objective-C and Objective-C++ behind a precompiled prefix header.
+  Legacy:
+    type: library.static
+    platform: macOS
+    sources: [Legacy]
+    settings:
+      base:
+        GCC_PREFIX_HEADER: Legacy/Legacy-Prefix.pch
+        GCC_PRECOMPILE_PREFIX_HEADER: YES
+        CLANG_ENABLE_MODULES: YES
+        CLANG_ENABLE_OBJC_ARC: YES
+  # Swift that reaches the library through a bridging header.
+  Tool:
+    type: tool
+    platform: macOS
+    sources: [Tool]
+    dependencies:
+      - target: Legacy
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Tool/Tool-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/Legacy
+        OTHER_LDFLAGS: -lc++
+        CODE_SIGNING_ALLOWED: NO
+schemes:
+  Tool:
+    build:
+      targets:
+        Tool: all
