@@ -248,6 +248,25 @@ struct PathMappingTests {
         #expect(PathMapping.packageIdentityPairs(oldFolder: "AppA", newFolder: "AppA").isEmpty)
     }
 
+    @Test("A neighbour's name that goes on past the suffix of a pattern is left alone")
+    func identityPairsWithSuffix() throws {
+        let neighbours = BytePattern.Siblings(
+            ofOld: [bytes("_Shared"), bytes(".Kit")], ofNew: [bytes("_Shared"), bytes(".Kit")])
+        let pairs = PathMapping.packageIdentityPairs(oldFolder: "AppA", newFolder: "AppB", siblings: neighbours)
+        #expect(pairs.first { $0.old == "PACKAGE-PRODUCT:AppA_" }?.siblings.ofOld == [bytes("Shared")])
+        #expect(pairs.first { $0.old == "<string>AppA." }?.siblings.ofOld == [bytes("Kit")])
+
+        let mapping = try PathMapping(pairs: pairs)
+        #expect(
+            mapping.replacing(in: "PACKAGE-PRODUCT:AppA_Shared_Lib PACKAGE-PRODUCT:AppA_Tool")
+                == "PACKAGE-PRODUCT:AppA_Shared_Lib PACKAGE-PRODUCT:AppB_Tool")
+        #expect(
+            mapping.replacing(in: "<string>AppA.Kit.Tests</string> IDENTIFIER\":\"AppA.Kit IDENTIFIER\":\"AppA.Tool")
+                == "<string>AppA.Kit.Tests</string> IDENTIFIER\":\"AppA.Kit IDENTIFIER\":\"AppB.Tool")
+        #expect(mapping.reversing(in: "PACKAGE-PRODUCT:AppB_Shared_Lib") == "PACKAGE-PRODUCT:AppB_Shared_Lib")
+        #expect(mapping.replacing(in: "PACKAGE:AppA_Shared PACKAGE:AppA") == "PACKAGE:AppA_Shared PACKAGE:AppB")
+    }
+
     @Test("What stands beside a folder under a longer name is read from the file system")
     func siblingEndings() throws {
         try withScratchFolder { root in

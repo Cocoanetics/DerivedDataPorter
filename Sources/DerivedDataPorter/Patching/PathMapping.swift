@@ -170,8 +170,8 @@ struct PathMapping: Sendable {
     /// (`<folder>.output`) from it. The name is only replaced in those contexts, because a bare
     /// folder name such as "App" would match far too much.
     ///
-    /// `siblings` is what stands beside the two folders under longer names. Where nothing but
-    /// the name ends a pattern, it is not replaced where it goes on as one of those.
+    /// `siblings` is what stands beside the two folders under longer names. A pattern is not
+    /// replaced where the name goes on as one of those, past the pattern's suffix if it has one.
     static func packageIdentityPairs(
         oldFolder: String, newFolder: String, siblings: BytePattern.Siblings = .init()
     ) -> [Pair] {
@@ -185,10 +185,18 @@ struct PathMapping: Sendable {
         let identityContexts: [(prefix: String, suffix: String)] = [
             ("/" + pluginOutputParent + "/", pluginOutputSuffix), ("/" + swiftBuildPluginOutputs + "/", "/"),
         ]
+        // Where a suffix follows the name, a neighbour's name goes on past it: `AppA_Shared` beside
+        // `AppA` goes on as `Shared` after `PACKAGE-PRODUCT:AppA_`.
+        func endings(_ endings: [[UInt8]], after suffix: String) -> [[UInt8]] {
+            let suffix = Array(suffix.utf8)
+            return endings.filter { $0.count > suffix.count && $0.starts(with: suffix) }
+                .map { Array($0[suffix.count...]) }
+        }
         return contexts.map {
             Pair(
                 old: $0.prefix + oldFolder + $0.suffix, new: $0.prefix + newFolder + $0.suffix,
-                siblings: $0.suffix.isEmpty ? siblings : .init())
+                siblings: .init(
+                    ofOld: endings(siblings.ofOld, after: $0.suffix), ofNew: endings(siblings.ofNew, after: $0.suffix)))
         }
             + identityContexts.map {
                 Pair(
