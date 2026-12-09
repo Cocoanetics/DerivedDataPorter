@@ -17,14 +17,26 @@ struct BytePattern: Sendable {
         case relativePath(after: [[UInt8]], inside: [String])
     }
 
+    /// What stands beside a moved folder under a name that begins with the folder's own: how each
+    /// such name goes on. `Shared` for `/work/AppAShared` beside `/work/AppA`.
+    struct Siblings: Sendable, Equatable {
+        /// Beside the folder that `old` names, and beside the one that `new` names.
+        var ofOld: [[UInt8]] = []
+        var ofNew: [[UInt8]] = []
+    }
+
     let old: [UInt8]
     let new: [UInt8]
     var context = Context.anywhere
+    /// An occurrence that goes on like one of these names is the path or the name of that other
+    /// folder. It has not moved, so the occurrence stays as it is.
+    var siblings = Siblings()
 
     /// Whether the occurrence at `offset` of `bytes` is one to replace. `reversed` is true where a
     /// replacement is undone: what was looked up in the file system when it was made is not looked
     /// up again.
     func accepts(_ bytes: UnsafeRawBufferPointer, at offset: Int, reversed: Bool = false) -> Bool {
+        guard !namesSibling(bytes, at: offset, reversed: reversed) else { return false }
         switch context {
         case .anywhere:
             return true
@@ -52,6 +64,19 @@ struct BytePattern: Sendable {
                 let path = Array(folder.utf8) + [UInt8(ascii: "/")] + rest + [0]
                 return path.withUnsafeBytes { access($0.bindMemory(to: CChar.self).baseAddress, F_OK) == 0 }
             }
+        }
+    }
+
+    /// Whether the occurrence at `offset` begins the name of something beside the moved folder,
+    /// as `/work/AppA` does in `/work/AppAShared/Sources`.
+    private func namesSibling(_ bytes: UnsafeRawBufferPointer, at offset: Int, reversed: Bool) -> Bool {
+        let endings = reversed ? siblings.ofNew : siblings.ofOld
+        guard !endings.isEmpty, let base = bytes.baseAddress else { return false }
+        // A value that is exactly as long as the pattern is the folder itself, whatever comes after it.
+        if Self.packedLength(endingBefore: offset, in: bytes) == old.count { return false }
+        let end = offset + old.count
+        return endings.contains { ending in
+            end + ending.count <= bytes.count && memcmp(base + end, ending, ending.count) == 0
         }
     }
 
@@ -109,6 +134,8 @@ struct PathMapping: Sendable {
     struct Pair: Sendable {
         let old: String
         let new: String
+        /// What stands beside the two folders under names that begin with theirs.
+        var siblings = BytePattern.Siblings()
     }
 
     let pairs: [Pair]
@@ -131,9 +158,8 @@ struct PathMapping: Sendable {
     var resizedFolders: [Resizing] = []
     /// Everything that is replaced as bytes wherever it stands.
     var bytePatterns: [BytePattern] { patterns + folderNumbers }
-    /// The pairs as bytes, longest first, for replacing in strings in either direction.
-    private let oldToNew: [(from: [UInt8], to: [UInt8])]
-    private let newToOld: [(from: [UInt8], to: [UInt8])]
+    /// The pairs as patterns, longest first, for replacing in strings in either direction.
+    private let stringPatterns: [BytePattern]
     private let identifierBytes: (from: [UInt8], to: [UInt8])?
 
     /// Replacements for the checkout folder's name where it occurs on its own.
@@ -143,7 +169,12 @@ struct PathMapping: Sendable {
     /// identifiers (`<folder>.<target>`) and the output folder of build tool plugins
     /// (`<folder>.output`) from it. The name is only replaced in those contexts, because a bare
     /// folder name such as "App" would match far too much.
-    static func packageIdentityPairs(oldFolder: String, newFolder: String) -> [Pair] {
+    ///
+    /// `siblings` is what stands beside the two folders under longer names. Where nothing but
+    /// the name ends a pattern, it is not replaced where it goes on as one of those.
+    static func packageIdentityPairs(
+        oldFolder: String, newFolder: String, siblings: BytePattern.Siblings = .init()
+    ) -> [Pair] {
         guard oldFolder != newFolder, oldFolder.utf8.count == newFolder.utf8.count else { return [] }
         let contexts: [(prefix: String, suffix: String)] = [
             ("PACKAGE:", ""), ("PACKAGE-PRODUCT:", "_"), ("PACKAGE-TARGET:", ""), ("PACKAGE-RESOURCE:", ""),
@@ -154,7 +185,11 @@ struct PathMapping: Sendable {
         let identityContexts: [(prefix: String, suffix: String)] = [
             ("/" + pluginOutputParent + "/", pluginOutputSuffix), ("/" + swiftBuildPluginOutputs + "/", "/"),
         ]
-        return contexts.map { Pair(old: $0.prefix + oldFolder + $0.suffix, new: $0.prefix + newFolder + $0.suffix) }
+        return contexts.map {
+            Pair(
+                old: $0.prefix + oldFolder + $0.suffix, new: $0.prefix + newFolder + $0.suffix,
+                siblings: $0.suffix.isEmpty ? siblings : .init())
+        }
             + identityContexts.map {
                 Pair(
                     old: $0.prefix + oldFolder.lowercased() + $0.suffix,
@@ -173,7 +208,13 @@ struct PathMapping: Sendable {
     /// letters, digits and `_` turned into `_` (the Swift package name and C identifiers).
     ///
     /// This covers what `packageIdentityPairs` cannot: the package name inside compiled modules.
-    static func distinctiveNamePairs(oldFolder: String, newFolder: String) -> [Pair] {
+    ///
+    /// `siblings` is what stands beside the two folders under longer names, such as
+    /// `App-agent-01-shared` beside `App-agent-01`. The name is not replaced where it goes on as
+    /// one of those, in the same spelling.
+    static func distinctiveNamePairs(
+        oldFolder: String, newFolder: String, siblings: BytePattern.Siblings = .init()
+    ) -> [Pair] {
         guard oldFolder != newFolder, oldFolder.utf8.count == newFolder.utf8.count,
             isDistinctive(oldFolder), isDistinctive(newFolder)
         else { return [] }
@@ -185,11 +226,57 @@ struct PathMapping: Sendable {
         ]
         var seen: Set<String> = []
         return spellings.compactMap { spell in
-            let pair = Pair(old: spell(oldFolder), new: spell(newFolder))
+            let pair = Pair(
+                old: spell(oldFolder), new: spell(newFolder),
+                siblings: .init(
+                    ofOld: endings(siblings.ofOld, after: oldFolder, spelled: spell),
+                    ofNew: endings(siblings.ofNew, after: newFolder, spelled: spell)))
             guard pair.old != pair.new, pair.old.utf8.count == pair.new.utf8.count, seen.insert(pair.old).inserted
             else { return nil }
             return pair
         }
+    }
+
+    /// How the names that begin with `folder` go on once they are spelled another way.
+    private static func endings(
+        _ endings: [[UInt8]], after folder: String, spelled spell: (String) -> String
+    ) -> [[UInt8]] {
+        let name = Array(spell(folder).utf8)
+        return endings.compactMap { ending in
+            let whole = Array(spell(folder + String(decoding: ending, as: UTF8.self)).utf8)
+            return whole.count > name.count && whole.starts(with: name) ? Array(whole[name.count...]) : nil
+        }
+    }
+
+    /// The pairs for folders that move, each with what stands beside it under a name that begins
+    /// with its own, such as `/work/AppAShared` beside `/work/AppA`. Such a neighbour can be a
+    /// package the project depends on: its path begins like the folder's, and it has not moved.
+    ///
+    /// A folder that moves itself is not counted as a neighbour. Its own, longer pair replaces
+    /// its path, and where only its name is written, that changes with the name it begins with.
+    static func folderPairs(_ folders: [(old: String, new: String)]) -> [Pair] {
+        folders.map { folder in
+            Pair(
+                old: folder.old, new: folder.new,
+                siblings: .init(
+                    ofOld: siblingEndings(of: folder.old, besides: folders.map(\.old)),
+                    ofNew: siblingEndings(of: folder.new, besides: folders.map(\.new))))
+        }
+    }
+
+    /// How the names go on that begin with the name of the folder at `path` and stand beside it:
+    /// `Shared` for `/work/AppA` where there is a `/work/AppAShared`. The paths in `moved` are
+    /// left out. The folder itself need not exist.
+    static func siblingEndings(of path: String, besides moved: [String] = []) -> [[UInt8]] {
+        let parent = (path as NSString).deletingLastPathComponent
+        let name = Array((path as NSString).lastPathComponent.utf8)
+        guard path.hasPrefix("/"), path != "/", !name.isEmpty else { return [] }
+        let beside = (try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? []
+        let staying = beside.filter { !moved.contains(parent == "/" ? "/" + $0 : parent + "/" + $0) }
+        return staying.map { Array($0.utf8) }
+            .filter { $0.count > name.count && $0.starts(with: name) }
+            .map { Array($0[name.count...]) }
+            .sorted { $0.lexicographicallyPrecedes($1) }
     }
 
     /// Under Xcode the build tool plugins of a root package write to
@@ -199,11 +286,15 @@ struct PathMapping: Sendable {
     static let pluginOutputSuffix = ".output"
     static let swiftBuildPluginOutputs = "plugins/outputs"
 
-    /// Patterns that only find the given paths, in both spellings, for searching without replacing.
-    static func patterns(finding paths: [String]) -> [BytePattern] {
-        paths.flatMap { path in
-            [path, path.replacingOccurrences(of: "/", with: "\\/")].map {
-                BytePattern(old: Array($0.utf8), new: Array($0.utf8))
+    /// Patterns that only find the old paths of the given folders, in both spellings, for
+    /// searching without replacing. A path that goes on as the name of something beside the
+    /// folder is that neighbour's and is not found.
+    static func patterns(finding folders: [Pair]) -> [BytePattern] {
+        folders.flatMap { folder in
+            [folder.old, folder.old.replacingOccurrences(of: "/", with: "\\/")].map {
+                BytePattern(
+                    old: Array($0.utf8), new: Array($0.utf8),
+                    siblings: .init(ofOld: folder.siblings.ofOld, ofNew: folder.siblings.ofOld))
             }
         }
     }
@@ -271,11 +362,13 @@ struct PathMapping: Sendable {
                       \(pair.new) (\(pair.new.utf8.count))
                     """)
             }
-            patterns.append(BytePattern(old: Array(pair.old.utf8), new: Array(pair.new.utf8)))
+            patterns.append(
+                BytePattern(old: Array(pair.old.utf8), new: Array(pair.new.utf8), siblings: pair.siblings))
             // JSONEncoder writes "/" as "\/", so the same path also occurs in that spelling.
             let escapedOld = pair.old.replacingOccurrences(of: "/", with: "\\/")
             let escapedNew = pair.new.replacingOccurrences(of: "/", with: "\\/")
-            patterns.append(BytePattern(old: Array(escapedOld.utf8), new: Array(escapedNew.utf8)))
+            patterns.append(
+                BytePattern(old: Array(escapedOld.utf8), new: Array(escapedNew.utf8), siblings: pair.siblings))
         }
         // After the others: a spelling that the patterns so far already turn into the new one,
         // as a distinctive folder name does, needs no search of its own.
@@ -291,9 +384,9 @@ struct PathMapping: Sendable {
         self.relativePatterns = relativePatterns
         patterns += relativePatterns
         self.pairs = pairs
-        let bytePairs = pairs.filter { $0.old != $0.new }.map { (from: Array($0.old.utf8), to: Array($0.new.utf8)) }
-        oldToNew = bytePairs.sorted { $0.from.count > $1.from.count }
-        newToOld = bytePairs.map { (from: $0.to, to: $0.from) }.sorted { $0.from.count > $1.from.count }
+        stringPatterns = pairs.filter { $0.old != $0.new }
+            .map { BytePattern(old: Array($0.old.utf8), new: Array($0.new.utf8), siblings: $0.siblings) }
+            .sorted { $0.old.count > $1.old.count }
         identifierBytes = identifierPrefix.map { (from: Array($0.old.utf8), to: Array($0.new.utf8)) }
         self.patterns = patterns.sorted { $0.old.count > $1.old.count }
     }
@@ -307,9 +400,7 @@ struct PathMapping: Sendable {
     private func replacing(in string: String, reversed: Bool) -> String {
         var bytes = Array(string.utf8)
         var changed = false
-        for pair in reversed ? newToOld : oldToNew where bytes.replaceOccurrences(of: pair.from, with: pair.to) > 0 {
-            changed = true
-        }
+        for pattern in stringPatterns where pattern.apply(to: &bytes, reversed: reversed) > 0 { changed = true }
         if let prefix = identifierBytes {
             let (from, to) = reversed ? (prefix.to, prefix.from) : (prefix.from, prefix.to)
             if bytes.starts(with: from) {

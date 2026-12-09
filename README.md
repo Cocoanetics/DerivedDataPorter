@@ -73,6 +73,10 @@ deprecated `--build-system native` is not supported.
 | `--skip-modules` | Run no compiler; the first edit of a target then recompiles every target that imports it |
 | `--from-other <path>` `--to-other <path>` | One more path the build folder names that differs for the new checkout, such as the second folder Xcode.app keeps for a package, see [Docs/Index.md](Docs/Index.md). Repeatable |
 
+A folder beside the checkout or the build folder whose name begins with theirs, `AppAShared`
+beside `AppA`, is taken not to have moved: its paths stay as they are, see
+[Docs/How-It-Works.md](Docs/How-It-Works.md#a-folder-beside-a-moved-one).
+
 The command prints what it did, here for a package that was built and tested with code
 coverage:
 
@@ -117,7 +121,7 @@ nothing new. [Docs/How-It-Works.md](Docs/How-It-Works.md) says what those tasks 
 first.
 
 Other commands: `ddporter check --path <old path> … <folder>` lists files that still mention a
-path, also where a precompiled module packs it; `ddporter unit-name <output path>` prints an
+path or something below it, also where a precompiled module packs it; `ddporter unit-name <output path>` prints an
 index-store unit name; and `ddporter xcode-suffix <path>` prints the letters that end the name
 of the folder Xcode.app keeps for a project, so that a relocated folder can be put where Xcode
 will look for it.
@@ -213,9 +217,10 @@ the machine they were written on.
 
 `Scripts/audit/audit.sh` compares a relocated build folder, file by file, with two builds made
 from nothing at the same place, and `Scripts/audit/builds.sh` then builds in both.
-`Scripts/trial-coverage.sh` makes coverage reports from a relocated folder, and
-`Scripts/trial-xcode-app.sh` opens one in Xcode.app. [Docs/Results.md](Docs/Results.md) has
-what they found.
+`Scripts/trial-coverage.sh` makes coverage reports from a relocated folder,
+`Scripts/trial-xcode-app.sh` opens one in Xcode.app, and `Scripts/trial-sibling.sh` relocates
+for a checkout with a package beside it. [Docs/Results.md](Docs/Results.md) has what they
+found.
 
 ## Acknowledgements
 

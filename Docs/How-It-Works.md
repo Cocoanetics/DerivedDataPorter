@@ -77,6 +77,39 @@ A path does not always stand in a file as its bytes.
 A fifth spelling is compressed and is written again as a whole, see
 [Coverage data](#coverage-data).
 
+### A folder beside a moved one
+
+A path is replaced with everything below it. Its bytes also begin the path of a folder beside
+it whose name goes on: `/work/AppA` begins `/work/AppAShared`, which can be a package the
+project depends on and which has not moved. What follows a path does not tell the two apart.
+In text it is a `/` or the end of a string, but a binary file stores a path by its length, and
+after it comes whatever is stored next, see [Results](Results.md#a-package-beside-the-checkout).
+
+`ddporter` asks the file system instead. It lists what stands beside each moved folder under a
+name that begins with the folder's own, and leaves an occurrence alone that goes on like one of
+those names. The folder's name is treated the same where it is replaced on its own, in every
+spelling: with `App-agent-01-shared` beside `App-agent-01`, `app-agent-01-shared` and
+`PACKAGE:App-agent-01-shared` stay as they are. The same holds on the way back, where a stored
+value is checked against the old paths before it is replaced: what stands beside the new folder
+under a longer name is not taken for a neighbour of the old one. The check at the end counts a
+path the same way, and so does `ddporter check`.
+
+Three things are not such a neighbour:
+
+- A string that announces its length and is exactly as long as the path is the folder itself,
+  whatever follows it. MessagePack values and the packed strings of precompiled modules are
+  written that way.
+- A folder that moves as well, such as a build folder `App-agent-01-build` beside the checkout.
+  Its own, longer path is replaced first, and its name changes with the checkout's.
+- Under different parents, `pool/a/App` and `pool/b/App`, everything below `pool/a` is expected
+  below `pool/b`, a package beside the checkout included: `pool/a/AppShared` becomes
+  `pool/b/AppShared`.
+
+The decision is made by the name alone. Where a neighbour's name is longer by a single
+character, `wt-10` beside `wt-1`, a binary file can have that character after a complete path
+by chance, and that occurrence then keeps the old path. Numbered slots of equal length are no
+neighbours of each other.
+
 ### The checkout folder's name
 
 When the root project is a Swift package (no `.xcodeproj`), Xcode uses the name of the checkout
@@ -109,8 +142,8 @@ Two layouts avoid that:
   Then nothing has to be replaced.
 
 In both the names must be equally long. `ddporter` also replaces the differing folders above the checkout (`pool/a` →
-`pool/b`) where a path ends with them, because `swift build` uses that folder as the working
-directory of its tasks.
+`pool/b`) where their name ends, at the end of a path or before the next `/`, because
+`swift build` uses that folder as the working directory of its tasks.
 
 ### Code signatures
 

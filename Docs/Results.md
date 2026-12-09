@@ -506,6 +506,55 @@ run, for a fourth checkout, gave the same: quiet after 29.7 s and 59 core-second
 written, 1.8 core-seconds for the source file. What Xcode shows from the index was not looked
 at, see [Not tested](#not-tested).
 
+## A package beside the checkout
+
+A project can depend on a package in a folder beside its checkout, and that folder's name can
+begin with the checkout's: `AppAShared` beside `AppA`. It does not move with the checkout, so
+its paths have to stay, see [How it works](How-It-Works.md#a-folder-beside-a-moved-one).
+`Scripts/trial-sibling.sh` builds a tool that depends on such a package, a Swift target on top
+of a C target, with `swift build`, relocates the scratch folder for a copy of the checkout and
+builds there.
+
+| Checkout and copy | Package beside them | Files that mention the package afterwards | Files that name it after the copy | What B's first build compiles |
+| --- | --- | --- | --- | --- |
+| `AppA`, `AppB` | `AppAShared`, before this was handled | 0 of 37 | 35 | everything: 5 compiles, 3 links |
+| `AppA`, `AppB` | `AppAShared` | 37 of 37 | 0 | the tool: 2 compiles, 1 link |
+| `AppA`, `AppB` | `AppA2` | 37 of 37 | 0 | the tool: 2 compiles, 1 link |
+| `AppA`, `AppB` | `AppBShared`, before this was handled | 37 of 37 | | everything: 5 compiles, 3 links |
+| `AppA`, `AppB` | `AppBShared` | 37 of 37 | | the tool: 2 compiles, 1 link |
+| `AppA`, `AppB` | `Shared`, to compare with | 39 of 39 | | the tool: 2 compiles, 1 link |
+| `App-agent-01`, `App-agent-02` | `App-agent-01-shared`, before this was handled | 0 of 37 | 35 | everything: 5 compiles, 3 links |
+| `App-agent-01`, `App-agent-02` | `App-agent-01-shared` | 37 of 37 | 0 | nothing |
+| `App-agent-01`, `App-agent-02` | `Shared-lib-99`, to compare with | 37 of 37 | | nothing |
+
+Before, the package's paths were replaced along with the checkout's and named a folder that
+does not exist, `AppBShared`. The module step failed for both Swift modules over a header it
+could not find there, and the build in B compiled what a build from nothing compiles. A
+package named after the copy, `AppBShared`, kept its paths, but 12 rule signatures and both
+records of the Swift driver could not be reproduced: on the way back from the new paths to the
+old ones its name became `AppAShared`. Now the relocation makes the same number of replacements
+as with a package of another name, and the build in B does the same. The tool compiles again in
+the first rows because `AppA` and `AppB` are no names that can be told apart from code, see
+[How it works](How-It-Works.md).
+
+Under different parents the package is expected beside the copy as well. With `a/App`,
+`a/AppShared`, `b/App` and `b/AppShared` the 37 files name `b/AppShared` afterwards and none
+`a/AppShared`, and B's first build compiles nothing, before and now.
+
+Why the end of a path is not looked for instead: in the scratch folder of SwiftMCP the paths of
+the checkout and of the folder itself occur 521,384 times. 520,596 times a `/` follows and
+123 times the end of a string. 665 times something else follows. 190 of those are MessagePack
+values, each followed by the header of the next value. 475 are in index units, which store the
+working directory, the folder above the checkout, and the path after it, `/SwiftMCP.build/…`,
+with nothing in between, so that the two read like the checkout's path. A rule that asked for a
+`/` or an end would have to know each such format.
+
+A scratch folder with no such neighbour comes out as before. SwiftMCP's, 27,984 files in
+2.0 GB, was relocated by the version before and by this one, without the module step: every
+file is the same, byte for byte. With the module step the only files that differ are
+precompiled modules which the compilers of that step write into the module cache, and those
+differ between two runs of one version too.
+
 ## Not tested
 
 - iOS device builds with real signing and provisioning.
@@ -524,3 +573,6 @@ at, see [Not tested](#not-tested).
   completing code. The trial had no look at the screen, see [Index](Index.md).
 - A prefix header of a C++ target, and a precompiled header that a project makes with a build
   rule of its own.
+- A package beside the checkout in a folder that Xcode or xcodebuild built. The trial used
+  `swift build`; the packed strings of precompiled modules, which it does not write there, were
+  tried on files made by hand.

@@ -5,11 +5,14 @@ import Foundation
 public enum BuildFolder {
     /// The files below `folder` that mention any of the absolute `paths`: in plain or in
     /// JSON-escaped spelling, or packed as precompiled modules keep them.
+    ///
+    /// A path counts with everything below it. What stands beside it under a name that begins
+    /// with its own, `/work/AppAShared` beside `/work/AppA`, is another path and does not count.
     public static func files(in folder: String, mentioning paths: [String]) -> [String] {
-        let paths = paths.map(canonicalPath)
+        let folders = PathMapping.folderPairs(paths.map(canonicalPath).map { ($0, $0) })
         return Relocator.leftovers(
-            at: canonicalPath(folder), patterns: PathMapping.patterns(finding: paths),
-            packed: PackedStrings.patterns(finding: paths))
+            at: canonicalPath(folder), patterns: PathMapping.patterns(finding: folders),
+            packed: PackedStrings.patterns(finding: folders))
     }
 
     /// The file name of the index-store unit for an output path as the compiler recorded it.

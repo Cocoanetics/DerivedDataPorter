@@ -57,10 +57,10 @@ public struct Relocation: Sendable {
         self.newWorktree = canonicalPath(newWorktree)
         self.oldDerivedData = canonicalPath(oldDerivedData)
         self.newDerivedData = canonicalDestination(newDerivedData)
-        let others = otherFolders.map {
-            PathMapping.Pair(old: canonicalPath($0.old), new: canonicalDestination($0.new))
-        }
-        movedPaths = 2 + others.count
+        let folders = PathMapping.folderPairs(
+            [(self.oldWorktree, self.newWorktree), (self.oldDerivedData, self.newDerivedData)]
+                + otherFolders.map { (canonicalPath($0.old), canonicalDestination($0.new)) })
+        movedPaths = folders.count
         self.clones = clones
         self.alignsSourceTimes = alignsSourceTimes
         self.keepsLogs = keepsLogs
@@ -69,13 +69,13 @@ public struct Relocation: Sendable {
         let newFolder = URL(fileURLWithPath: self.newWorktree).lastPathComponent
         // A distinctive folder name is replaced wherever it stands. That covers every place in
         // which a plain one is replaced, and each pattern less is one search less through every file.
-        let distinctive = PathMapping.distinctiveNamePairs(oldFolder: oldFolder, newFolder: newFolder)
-        let identity = PathMapping.packageIdentityPairs(oldFolder: oldFolder, newFolder: newFolder)
+        // What stands beside the checkout under a longer name keeps that name, in a path or alone.
+        let beside = folders[0].siblings
+        let distinctive = PathMapping.distinctiveNamePairs(
+            oldFolder: oldFolder, newFolder: newFolder, siblings: beside)
+        let identity = PathMapping.packageIdentityPairs(oldFolder: oldFolder, newFolder: newFolder, siblings: beside)
         mapping = try PathMapping(
-            pairs: [
-                .init(old: self.oldWorktree, new: self.newWorktree),
-                .init(old: self.oldDerivedData, new: self.newDerivedData),
-            ] + others + (distinctive.isEmpty ? identity : distinctive),
+            pairs: folders + (distinctive.isEmpty ? identity : distinctive),
             ancestors: PathMapping.ancestorPairs(oldWorktree: self.oldWorktree, newWorktree: self.newWorktree),
             oldFolder: oldFolder, newFolder: newFolder)
         self.oldFolder = oldFolder
@@ -163,11 +163,11 @@ public struct Relocation: Sendable {
 
         // The check looks for the paths themselves, absolute, relative to a folder above them and
         // packed, which is what it promises, not for the shorter patterns derived from them.
-        let oldPaths = mapping.pairs.prefix(movedPaths).map(\.old)
+        let moved = Array(mapping.pairs.prefix(movedPaths))
         report.leftovers = Relocator.leftovers(
             at: newDerivedData,
-            patterns: PathMapping.patterns(finding: oldPaths) + mapping.relativePatterns,
-            packed: PackedStrings.patterns(finding: oldPaths), untouched: untouched, includesProfiles: false)
+            patterns: PathMapping.patterns(finding: moved) + mapping.relativePatterns,
+            packed: PackedStrings.patterns(finding: moved), untouched: untouched, includesProfiles: false)
         finish("leftovers")
         report.tally = tally
         // SDK modules inside the folder get names that hash its path; see Docs/Modules.md.

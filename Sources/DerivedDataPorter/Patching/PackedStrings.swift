@@ -19,10 +19,36 @@ enum PackedStrings {
         /// The first bit of the path within the first byte, and how many bits the path takes.
         let shift: Int
         let bitCount: Int
+        /// How the names go on that begin with the folder's name and stand beside it, each
+        /// character as the twelve bits it is written with. A path that goes on like one of them
+        /// is that neighbour's, which has not moved.
+        var siblings: [[UInt16]] = []
 
         /// The bytes that belong to the path entirely: what a file is searched for.
         var whole: Range<Int> {
             (mask[0] == 0xff ? 0 : 1)..<(mask[mask.count - 1] == 0xff ? mask.count : mask.count - 1)
+        }
+
+        /// Whether the path whose first byte is at `offset` goes on as the name of a neighbour.
+        func namesSibling(in bytes: UnsafeRawBufferPointer, at offset: Int) -> Bool {
+            guard !siblings.isEmpty else { return false }
+            let start = offset * 8 + shift
+            // A string is written as its length and then its characters. With its own length
+            // before it the path is the whole string: the folder itself, whatever comes next.
+            // The six bits before that length end a number if their flag is not set.
+            let length = bitCount / 12
+            let width = length < 32 ? 6 : 12
+            let announced = length < 32 ? UInt16(length) : PackedStrings.unit(length)
+            if PackedStrings.bits(width, at: start - width, in: bytes) == announced,
+                (PackedStrings.bits(6, at: start - width - 6, in: bytes) ?? 0) & 0x20 == 0
+            {
+                return false
+            }
+            return siblings.contains { ending in
+                ending.enumerated().allSatisfy { index, unit in
+                    PackedStrings.bits(12, at: start + bitCount + 12 * index, in: bytes) == unit
+                }
+            }
         }
     }
 
@@ -39,20 +65,41 @@ enum PackedStrings {
         pairs
             .filter { $0.old.hasPrefix("/") && $0.old.utf8.count == $0.new.utf8.count }
             .sorted { $0.old.utf8.count > $1.old.utf8.count }
-            .flatMap { pair in
-                (0..<8).compactMap { shift in
+            .flatMap { pair -> [Pattern] in
+                // A name with a control character in it is written another way; none has one.
+                let siblings = pair.siblings.ofOld
+                    .filter { $0.allSatisfy { $0 >= 0x20 } }
+                    .map { $0.map { unit(Int($0)) } }
+                return (0..<8).compactMap { shift in
                     guard let old = packed(Array(pair.old.utf8), shift: shift),
                         let new = packed(Array(pair.new.utf8), shift: shift)
                     else { return nil }
                     return Pattern(
-                        old: old.bits, new: new.bits, mask: old.mask, shift: shift, bitCount: 12 * pair.old.utf8.count)
+                        old: old.bits, new: new.bits, mask: old.mask, shift: shift,
+                        bitCount: 12 * pair.old.utf8.count, siblings: siblings)
                 }
             }
     }
 
-    /// Patterns that only find the given paths, for searching without replacing.
-    static func patterns(finding paths: [String]) -> [Pattern] {
-        patterns(for: paths.map { PathMapping.Pair(old: $0, new: $0) })
+    /// Patterns that only find the old paths of the given folders, for searching without replacing.
+    static func patterns(finding folders: [PathMapping.Pair]) -> [Pattern] {
+        patterns(for: folders.map { PathMapping.Pair(old: $0.old, new: $0.old, siblings: $0.siblings) })
+    }
+
+    /// A number from 32 to 1023 as an operand: its low five bits with the flag that more follow,
+    /// then the remaining ones. The characters of a path are such numbers, and so is its length.
+    fileprivate static func unit(_ value: Int) -> UInt16 {
+        UInt16(value & 0x1f) | 0x20 | UInt16(value >> 5) << 6
+    }
+
+    /// The `count` bits, sixteen at most, from bit `position` of `bytes` on; nil if they are not all there.
+    fileprivate static func bits(_ count: Int, at position: Int, in bytes: UnsafeRawBufferPointer) -> UInt16? {
+        guard position >= 0, position + count <= bytes.count * 8 else { return nil }
+        var value: UInt32 = 0
+        for index in 0...((position % 8 + count - 1) / 8) {
+            value |= UInt32(bytes[position / 8 + index]) << UInt32(8 * index)
+        }
+        return UInt16(truncatingIfNeeded: value >> UInt32(position % 8)) & UInt16((1 << count) - 1)
     }
 
     /// The bits of `bytes` when each is written as an operand, the first bit at `shift` of a byte.
@@ -62,12 +109,11 @@ enum PackedStrings {
         var bits = [UInt8](repeating: 0, count: (shift + 12 * bytes.count + 7) / 8)
         var mask = bits
         for (index, byte) in bytes.enumerated() {
-            // The low five bits with the flag that more follow, then the remaining three.
-            let unit = UInt16(byte & 0x1f) | 0x20 | UInt16(byte >> 5) << 6
+            let operand = unit(Int(byte))
             for bit in 0..<12 {
                 let position = shift + 12 * index + bit
                 mask[position / 8] |= 1 << UInt8(position % 8)
-                if unit >> UInt16(bit) & 1 == 1 { bits[position / 8] |= 1 << UInt8(position % 8) }
+                if operand >> UInt16(bit) & 1 == 1 { bits[position / 8] |= 1 << UInt8(position % 8) }
             }
         }
         return (bits, mask)
@@ -90,7 +136,8 @@ enum PackedStrings {
                     let offset = base.distance(to: hit) - whole.lowerBound
                     guard offset >= 0, offset + pattern.old.count <= bytes.count,
                         bytes[offset] & pattern.mask[0] == pattern.old[0],
-                        bytes[offset + last] & pattern.mask[last] == pattern.old[last]
+                        bytes[offset + last] & pattern.mask[last] == pattern.old[last],
+                        !pattern.namesSibling(in: bytes, at: offset)
                     else { continue }
                     // The longer paths were looked for first: a path inside one of them is part of it.
                     let start = offset * 8 + pattern.shift
