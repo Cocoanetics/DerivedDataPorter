@@ -1,5 +1,7 @@
 # DerivedDataPorter
 
+![Status: experimental](https://img.shields.io/badge/status-experimental-orange)
+
 `ddporter` makes the Xcode build data of one checkout usable from another. It clones a
 DerivedData folder copy-on-write and rewrites every path, signature and hash that ties it to
 its origin, so that a new git worktree starts with an incremental build and a warm index
