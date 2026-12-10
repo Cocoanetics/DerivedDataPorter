@@ -1,0 +1,352 @@
+{
+ "client": {
+  "name": "basic",
+  "version": 0,
+  "file-system": "device-agnostic"
+ },
+ "targets": {
+  "": [
+   "<all>"
+  ]
+ },
+ "commands": {
+  "Gate target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-begin": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-begin>"
+   ]
+  },
+  "Gate target-Tool-PACKAGE-TARGET:AppA": {
+   "tool": "phony",
+   "inputs": [
+    "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-begin>"
+   ],
+   "outputs": [
+    "<target-Tool-PACKAGE-TARGET:AppA>"
+   ]
+  },
+  "Gate target-Shared-PACKAGE-TARGET:AppAShared": {
+   "tool": "phony",
+   "inputs": [
+    "/work/AppAShared/Sources/Shared/shared.c"
+   ],
+   "outputs": [
+    "<target-Shared-PACKAGE-TARGET:AppAShared>"
+   ],
+   "allow-missing-inputs": true
+  },
+  "Gate target-Other-PACKAGE-TARGET:AppBShared": {
+   "tool": "phony",
+   "inputs": [
+    "/work/AppBShared/Sources/Other/other.c"
+   ],
+   "outputs": [
+    "<target-Other-PACKAGE-TARGET:AppBShared>"
+   ],
+   "allow-missing-inputs": true
+  },
+  "P0:target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos:Debug:CompileC /work/AppA/.build/out/Intermediates.noindex/Tool.build/Debug/Tool.build/Objects-normal/arm64/main.o /work/AppA/Sources/Tool/main.c normal arm64 c com.apple.compilers.llvm.clang.1_0.compiler": {
+   "tool": "shell",
+   "description": "CompileC /work/AppA/.build/out/Intermediates.noindex/Tool.build/Debug/Tool.build/Objects-normal/arm64/main.o /work/AppA/Sources/Tool/main.c normal arm64 c com.apple.compilers.llvm.clang.1_0.compiler",
+   "inputs": [
+    "/work/AppA/Sources/Tool/main.c",
+    "/work/AppA/Sources/Tool/",
+    "/work/AppAShared/Sources/Shared/include/shared.h",
+    "/work/AppBShared/Sources/Other/include/other.h",
+    "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-begin>"
+   ],
+   "outputs": [
+    "/work/AppA/.build/out/Intermediates.noindex/Tool.build/Debug/Tool.build/Objects-normal/arm64/main.o"
+   ],
+   "args": [
+    "/usr/bin/true",
+    "-c",
+    "/work/AppA/Sources/Tool/main.c",
+    "-I/work/AppAShared/Sources/Shared/include",
+    "-I/work/AppBShared/Sources/Other/include",
+    "-o",
+    "/work/AppA/.build/out/Intermediates.noindex/Tool.build/Debug/Tool.build/Objects-normal/arm64/main.o"
+   ],
+   "env": {
+    "LANG": "C",
+    "SRCROOT": "/work/AppA"
+   },
+   "allow-missing-inputs": true,
+   "signature": "654d0e5dbe5b0b2d747378224688c0c3"
+  },
+  "P0:target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos:Debug:Ld /work/AppA/.build/out/Products/Debug/Tool normal": {
+   "tool": "shell",
+   "description": "Ld /work/AppA/.build/out/Products/Debug/Tool normal",
+   "inputs": [
+    "/work/AppA/.build/out/Intermediates.noindex/Tool.build/Debug/Tool.build/Objects-normal/arm64/main.o",
+    "/work/AppAShared/.build/out/Products/Debug/libShared.a"
+   ],
+   "outputs": [
+    "/work/AppA/.build/out/Products/Debug/Tool"
+   ],
+   "args": [
+    "/usr/bin/true",
+    "-o",
+    "/work/AppA/.build/out/Products/Debug/Tool",
+    "/work/AppA/.build/out/Intermediates.noindex/Tool.build/Debug/Tool.build/Objects-normal/arm64/main.o",
+    "/work/AppAShared/.build/out/Products/Debug/libShared.a"
+   ],
+   "env": {},
+   "allow-missing-inputs": true,
+   "signature": "a709e91f9c58066da366ac4ad2685449"
+  },
+  "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-Debug-macosx--arm64-build-headers-stale-file-removal>": {
+   "tool": "stale-file-removal",
+   "expectedOutputs": [
+    "/work/AppA/.build/out/Intermediates.noindex/Tool.build/Debug/Tool.build/Objects-normal/arm64/main.o",
+    "/work/AppA/.build/out/Products/Debug/Tool",
+    "/work/AppAShared/.build/out/Products/Debug/libShared.a"
+   ],
+   "roots": [
+    "/work/AppA/.build/out"
+   ],
+   "outputs": [
+    "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-Debug-macosx--arm64-build-headers-stale-file-removal>"
+   ]
+  },
+  "Gate target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-end": {
+   "tool": "phony",
+   "inputs": [
+    "/work/AppA/.build/out/Products/Debug/Tool",
+    "<target-Tool-PACKAGE-TARGET:AppA>",
+    "<target-Shared-PACKAGE-TARGET:AppAShared>",
+    "<target-Other-PACKAGE-TARGET:AppBShared>",
+    "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-Debug-macosx--arm64-build-headers-stale-file-removal>"
+   ],
+   "outputs": [
+    "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-end>"
+   ]
+  },
+  "P": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-1>"
+   ]
+  },
+  "Pa": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-2>"
+   ]
+  },
+  "Pab": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-3>"
+   ]
+  },
+  "Pabc": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-4>"
+   ]
+  },
+  "Pabcdef": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-7>"
+   ]
+  },
+  "Pabcdefg": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-8>"
+   ]
+  },
+  "Pabcdefgh": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-9>"
+   ]
+  },
+  "Pabcdefghijklmn": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-15>"
+   ]
+  },
+  "Pabcdefghijklmno": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-16>"
+   ]
+  },
+  "Pabcdefghijklmnop": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-17>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmn": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-31>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmno": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-32>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnop": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-33>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghij": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-63>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijk": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-64>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijkl": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-65>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijk": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-100>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789ab": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-127>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abc": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-128>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcd": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-129>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-191>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz01234": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-192>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz012345": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-193>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuv": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-255>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-256>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwx": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-257>"
+   ]
+  },
+  "Probe /work/AppA/abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvw": {
+   "tool": "phony",
+   "inputs": [],
+   "outputs": [
+    "<probe-400>"
+   ]
+  },
+  "<all>": {
+   "tool": "phony",
+   "inputs": [
+    "<target-Tool-PACKAGE-PRODUCT:AppA_Tool-SDKROOT:macosx:SDK_VARIANT:macos-end>",
+    "<probe-1>",
+    "<probe-2>",
+    "<probe-3>",
+    "<probe-4>",
+    "<probe-7>",
+    "<probe-8>",
+    "<probe-9>",
+    "<probe-15>",
+    "<probe-16>",
+    "<probe-17>",
+    "<probe-31>",
+    "<probe-32>",
+    "<probe-33>",
+    "<probe-63>",
+    "<probe-64>",
+    "<probe-65>",
+    "<probe-100>",
+    "<probe-127>",
+    "<probe-128>",
+    "<probe-129>",
+    "<probe-191>",
+    "<probe-192>",
+    "<probe-193>",
+    "<probe-255>",
+    "<probe-256>",
+    "<probe-257>",
+    "<probe-400>"
+   ],
+   "outputs": [
+    "<all>"
+   ]
+  }
+ }
+}

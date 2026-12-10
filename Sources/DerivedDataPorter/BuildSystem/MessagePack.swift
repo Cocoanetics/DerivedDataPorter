@@ -67,8 +67,9 @@ struct PackNode {
         case 0xc4, 0xd9: return PackNode(value: .bytes(try payload(try length(1))), range: start..<index)
         case 0xc5, 0xda: return PackNode(value: .bytes(try payload(try length(2))), range: start..<index)
         case 0xc6, 0xdb: return PackNode(value: .bytes(try payload(try length(4))), range: start..<index)
-        case 0xca: index += 4; return PackNode(value: .other, range: start..<index)
-        case 0xcb: index += 8; return PackNode(value: .other, range: start..<index)
+        case 0xca, 0xcb:
+            _ = try payload(tag == 0xca ? 4 : 8)
+            return PackNode(value: .other, range: start..<index)
         case 0xcf, 0xd3:
             return PackNode(value: .integer(Int64(truncatingIfNeeded: try length(8))), range: start..<index)
         case 0xdc: return try array(try length(2))

@@ -1,3 +1,6 @@
+// The names are those of LLVM's code, so that the two can be read side by side.
+// swiftlint:disable identifier_name
+
 /// LLVM's `hash_value` / `hash_combine` (ADT/Hashing.h) with the fixed seed, as vendored by llbuild.
 /// llbuild stores rule signatures computed with it in `build.db`.
 enum LLVMHash {
@@ -164,3 +167,4 @@ enum LLVMHash {
         }
     }
 }
+// swiftlint:enable identifier_name

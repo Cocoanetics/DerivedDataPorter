@@ -279,11 +279,16 @@ extension CoverageData {
             return .rewritten(list + [UInt8](repeating: 0, count: region.count - list.count))
         }
         if let list = packed(renamed), let fit = fitted(list) { return fit }
-        for form in relativeForms(of: renamed) {
+        let forms = relativeForms(of: renamed)
+        for form in forms {
             if let list = packed(form), let fit = fitted(list) { return fit }
         }
-        let text = renamed.flatMap { leb($0.count) + $0 }
-        return fitted(leb(renamed.count) + leb(text.count) + [0] + text) ?? .kept
+        // A list of one or two sources hardly packs at all: as it is, it can be the smaller one.
+        for form in [renamed] + forms {
+            let text = form.flatMap { leb($0.count) + $0 }
+            if let fit = fitted(leb(form.count) + leb(text.count) + [0] + text) { return fit }
+        }
+        return .kept
     }
 
     private static func names(in bytes: [UInt8], count: Int) -> [[UInt8]]? {

@@ -29,7 +29,8 @@ enum IndexStoreRelocator {
         var removed: Set<String> = []
         for file in listing.files where file.hasSuffix("/data.mdb") {
             var directory = (file as NSString).deletingLastPathComponent
-            while directory.count > root.count, (directory as NSString).lastPathComponent.wholeMatch(of: /v\d+/) == nil
+            while directory.count > root.count,
+                (directory as NSString).lastPathComponent.wholeMatch(of: /v\d+/) == nil
             {
                 directory = (directory as NSString).deletingLastPathComponent
             }

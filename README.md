@@ -67,11 +67,15 @@ deprecated `--build-system native` is not supported.
 
 | Option | Effect |
 | --- | --- |
-| `--in-place` | `<DD-B>` already exists as a copy of `<DD-A>`; only patch it |
+| `--in-place` | `<DD-B>` already exists as a copy of `<DD-A>`; only patch it. Signed programs and libraries in it may have run and are replaced by patched clones, see [Docs/How-It-Works.md](Docs/How-It-Works.md#code-signatures) |
 | `--no-source-times` | Do not align modification times in checkout B with A |
 | `--keep-logs` | Keep the build logs, which cannot be patched |
 | `--skip-modules` | Run no compiler; the first edit of a target then recompiles every target that imports it |
 | `--from-other <path>` `--to-other <path>` | One more path the build folder names that differs for the new checkout, such as the second folder Xcode.app keeps for a package, see [Docs/Index.md](Docs/Index.md). Repeatable |
+
+A folder beside the checkout or the build folder whose name begins with theirs, `AppAShared`
+beside `AppA`, is taken not to have moved: its paths stay as they are, see
+[Docs/How-It-Works.md](Docs/How-It-Works.md#a-folder-beside-a-moved-one).
 
 The command prints what it did, here for a package that was built and tested with code
 coverage:
@@ -117,7 +121,7 @@ nothing new. [Docs/How-It-Works.md](Docs/How-It-Works.md) says what those tasks 
 first.
 
 Other commands: `ddporter check --path <old path> … <folder>` lists files that still mention a
-path, also where a precompiled module packs it; `ddporter unit-name <output path>` prints an
+path or something below it, also where a precompiled module packs it; `ddporter unit-name <output path>` prints an
 index-store unit name; and `ddporter xcode-suffix <path>` prints the letters that end the name
 of the folder Xcode.app keeps for a project, so that a relocated folder can be put where Xcode
 will look for it.
@@ -202,9 +206,42 @@ the new build folder then and build from nothing. `otherFolders:` takes the pair
 ## Development
 
 ```
-Scripts/lint.sh          # swift-format lint, strict
-Scripts/lint.sh --fix    # format in place, then lint
+swift test                 # the unit tests, a second or two
+Scripts/lint.sh            # swift-format and SwiftLint, both strict
+Scripts/lint.sh --fix      # let both rewrite what they can, then lint
+Scripts/install-hooks.sh   # once per clone: the same for the files of each commit
 ```
+
+`swift format`, which comes with the toolchain, lays the code out as `.swift-format` says.
+[SwiftLint](https://github.com/realm/SwiftLint) (`brew install swiftlint`) looks at the rest;
+`.swiftlint.yml` says where its rules were changed and why. On GitHub every pull request is
+built and tested on macOS and checked for its formatting (`.github/workflows/swift.yml`), and
+linted with the SwiftLint version that `.swiftlint-version` names
+(`.github/workflows/swiftlint.yml`).
+
+The tests in `Tests/DerivedDataPorterTests` check the library against what the tools themselves
+compute, in three ways:
+
+- **Reference values.** `Fixtures/` holds what llbuild stored as signatures for a small build
+  and for the same build at another place, the names clang and the Swift compiler gave index
+  units, the hashes the Swift driver recorded for lists of arguments, and the names Xcode gave
+  its DerivedData folders. `Scripts/test-fixtures.py` asks the tools again and writes the files
+  anew. Run it after a change of toolchain: a difference in the files is a difference in what the
+  build systems compute, and the tests then say where `ddporter` no longer agrees with them. It
+  needs Xcode, makes two projects in `/Users/Shared/ddporter-fixtures` and removes them again,
+  together with the two folders in DerivedData that asking Xcode creates.
+- **Files the compiler writes.** Some tests compile a few lines of C or C++ in two folders of a
+  scratch folder, relocate the first folder's output and compare it, byte for byte, with what
+  the compiler, the linker and `dsymutil` made in the second: the name tables of debug
+  information, a signed program, a dSYM. Others ask a tool to read what was relocated: clang a
+  precompiled header, `llvm-cov` the coverage data of a program, the system a program that it
+  is still running from the folder. They run where `xcrun` is.
+- **Data made by hand** for everything else: byte patterns, packed strings, MessagePack, SQLite,
+  the task store, and whole relocations of a small build folder in SwiftPM's and in Xcode's
+  layout, through the library and through the built `ddporter`.
+
+Not covered by them are the module step and the folder numbers of precompiled headers, which
+need a real build; the scripts below try those.
 
 `Sample/` is the small SwiftUI app used for the measurements, `SampleHeaders/` a project with
 a prefix header. The scripts in `Scripts/` reproduce the measurements, and
@@ -213,9 +250,10 @@ the machine they were written on.
 
 `Scripts/audit/audit.sh` compares a relocated build folder, file by file, with two builds made
 from nothing at the same place, and `Scripts/audit/builds.sh` then builds in both.
-`Scripts/trial-coverage.sh` makes coverage reports from a relocated folder, and
-`Scripts/trial-xcode-app.sh` opens one in Xcode.app. [Docs/Results.md](Docs/Results.md) has
-what they found.
+`Scripts/trial-coverage.sh` makes coverage reports from a relocated folder,
+`Scripts/trial-xcode-app.sh` opens one in Xcode.app, and `Scripts/trial-sibling.sh` relocates
+for a checkout with a package beside it. [Docs/Results.md](Docs/Results.md) has what they
+found.
 
 ## Acknowledgements
 

@@ -1,0 +1,82 @@
+included:
+  - Sources
+  - Tests
+  - Package.swift
+
+excluded:
+  - .build
+  - .swiftpm
+  - "**/.build"
+  - "**/.swiftpm"
+  # Generated from swift-driver's list of options: a table of a thousand lines, one option each.
+  - Sources/DerivedDataPorter/BuildSystem/SwiftDriverOptions.swift
+
+# How the code is laid out is the formatter's business: `.swift-format`, which Scripts/lint.sh
+# checks and applies with the `swift format` of the toolchain. SwiftLint looks at the rest, and
+# where the two would ask for different things it gives way.
+
+disabled_rules:
+  # swift-format puts a comma after the last element of a collection that spans lines if it has
+  # several elements, and takes it away if it has one. SwiftLint can only ask for all or none.
+  - trailing_comma
+  # The rule is meant for `Data`. The library works on the bytes of files as `[UInt8]`, and
+  # `String(decoding:as:)` is how a string is made of those; SwiftLint cannot tell the two apart.
+  - optional_data_string_conversion
+
+# swift-format gives the brace a line of its own after a condition or a signature that spans lines.
+opening_brace:
+  ignore_multiline_statement_conditions: true
+  ignore_multiline_function_signatures: true
+  ignore_multiline_type_headers: true
+
+identifier_name:
+  excluded:
+    - id
+    # The counterpart of `from` where a path is mapped.
+    - to
+
+# The limits below are wider than SwiftLint's defaults, which are given with each. With
+# `--strict` the `warning` is what counts; `error` is the ceiling of a run without it. What
+# goes beyond a limit for a reason says so where it stands, with `swiftlint:disable`.
+
+# A reader of a binary format checks before every step, and each check counts as a branch.
+# A `switch` over the tags of a format is a table and is not counted. Default: 10 and 20.
+cyclomatic_complexity:
+  warning: 20
+  error: 30
+  ignores_case_statements: true
+
+# The steps of a relocation depend on their order, and a hash is written down as its reference
+# has it: both read better in one piece. Default: 50 and 100.
+function_body_length:
+  warning: 100
+  error: 150
+
+# Lines of code: the comments that say what a format looks like do not make a file harder to
+# find one's way in. Default: 400 and 1000, comments included.
+file_length:
+  warning: 800
+  error: 1200
+  ignore_comment_only_lines: true
+
+# A suite of tests is one type with all its cases. Default: 250 and 350.
+type_body_length:
+  warning: 500
+  error: 700
+
+# What a task is run or signed with is several things at once: its arguments, its environment,
+# its directory, what it depends on. Default: 5 and 8.
+function_parameter_count:
+  warning: 6
+  error: 8
+
+# Three values that go together inside one file, such as the key, signature and value of a
+# rule, are a tuple. Default: 2 and 3.
+large_tuple:
+  warning: 3
+  error: 4
+
+# The parts of a format are types inside the type that reads it, one level further in than
+# the default allows.
+nesting:
+  type_level: 2

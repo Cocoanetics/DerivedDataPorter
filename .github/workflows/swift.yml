@@ -1,0 +1,63 @@
+---
+name: Swift
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+# Cancel earlier runs of this workflow on the same branch as soon as a new
+# commit comes in.
+concurrency:
+  group: swift-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+
+  # ddporter is for macOS only: it patches what Xcode and SwiftPM build there.
+  build-macos:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      # Xcode 27.1 ships Swift 6.4.x. Some of the tests compile a few lines with
+      # its clang and read the result back with its tools.
+      - name: Select Xcode 27.1
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.1"
+      - name: Verify Swift version
+        run: v="$(swift --version 2>&1)"; echo "$v"; echo "$v" | grep -q "Swift version 6\.4"
+      - name: Build (macOS)
+        run: swift build --build-tests -v
+      - name: Test (macOS)
+        run: swift test -v --skip-build
+      # The optimized build is the one that gets installed.
+      - name: Build & smoke-test the CLI (macOS)
+        run: |
+          swift build -c release --product ddporter
+          BIN="$(swift build -c release --product ddporter --show-bin-path)"
+          "$BIN/ddporter" --help
+          # The name Xcode gives the DerivedData folder of this project, from the tests' fixtures.
+          suffix="$("$BIN/ddporter" xcode-suffix /Users/Shared/ddporter-fixtures/AppA/AppA.xcodeproj)"
+          echo "$suffix"
+          test "$suffix" = gletkpktfejmbueyclakkterwqci
+
+  # The layout of the sources, which Scripts/lint.sh checks locally together
+  # with SwiftLint. SwiftLint has its own workflow.
+  format:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      # The formatter is the one of the toolchain, so that is selected as above.
+      - name: Select Xcode 27.1
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "27.1"
+      - name: Check formatting
+        run: swift format lint --strict --recursive --parallel Package.swift Sources Tests

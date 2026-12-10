@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Does for the staged Swift files of the package what Scripts/lint.sh --fix does for all of
+# them: SwiftLint and swift-format rewrite what they can, then neither may have anything left
+# to report. Activate once per clone: Scripts/install-hooks.sh
+set -euo pipefail
+
+[ -n "${CI:-}" ] && exit 0   # CI lints separately; this is for local enforcement.
+
+if ! command -v swiftlint >/dev/null 2>&1; then
+  echo "swiftlint not found — install via 'brew install swiftlint' (or skip with --no-verify)" >&2
+  exit 1
+fi
+
+# The files that Scripts/lint.sh and CI look at; Sample/ and SampleHeaders/ are not among them.
+staged=()
+while IFS= read -r -d '' file; do
+  case "$file" in
+    Package.swift|Sources/*.swift|Tests/*.swift) staged+=("$file") ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+[ ${#staged[@]} -eq 0 ] && exit 0
+
+# Refuse if any staged Swift file also has unstaged edits — otherwise the
+# rewriting + `git add` would silently sweep working-tree changes into the
+# commit. This is the single most important safety rail.
+dirty=$(git diff --name-only -- "${staged[@]}")
+if [ -n "$dirty" ]; then
+  echo "pre-commit: staged Swift files have unstaged changes — stage or stash first:" >&2
+  printf '  %s\n' $dirty >&2
+  exit 1
+fi
+
+# SwiftLint exits 1 with "No lintable files found" when every staged file
+# matches `excluded:` in .swiftlint.yml (the generated option table). That is
+# not a failure: it was handed files and correctly left them out.
+run_swiftlint() {
+  local out
+  if out=$(swiftlint lint "$@" 2>&1); then
+    [ -n "$out" ] && printf '%s\n' "$out"
+    return 0
+  fi
+  if [[ "$out" == "Error: No lintable files found"* ]]; then
+    return 0
+  fi
+  printf '%s\n' "$out" >&2
+  return 1
+}
+
+run_swiftlint --fix --quiet --force-exclude "${staged[@]}"
+swift format format --in-place "${staged[@]}"
+git add -- "${staged[@]}"
+swift format lint --strict "${staged[@]}"
+run_swiftlint --strict --quiet --force-exclude "${staged[@]}"

@@ -12,14 +12,7 @@ enum CodeSignature {
     /// Recomputes the page hashes of the file behind `descriptor`, which must be open for reading
     /// and writing. Returns whether anything changed.
     static func rehash(descriptor: Int32) -> Bool {
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_size >= 32 else { return false }
-        var magic = [UInt8](repeating: 0, count: 4)
-        guard pread(descriptor, &magic, 4, 0) == 4, isMachO(magic) else { return false }
-
-        var file = [UInt8](repeating: 0, count: Int(info.st_size))
-        guard pread(descriptor, &file, file.count, 0) == file.count else { return false }
-
+        guard var file = contents(descriptor: descriptor) else { return false }
         var changed = false
         for slice in slices(of: file) {
             guard let signature = signatureRange(in: file, slice: slice) else { continue }
@@ -28,6 +21,28 @@ enum CodeSignature {
             }
         }
         return changed
+    }
+
+    /// Whether a file holds signed code: a program, a library or a bundle as the linker writes it
+    /// for arm64, which the system checks against its signature whenever it runs or loads it.
+    static func isPresent(inFileAt path: String) -> Bool {
+        let descriptor = open(path, O_RDONLY)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        guard let file = contents(descriptor: descriptor) else { return false }
+        return slices(of: file).contains { signatureRange(in: file, slice: $0) != nil }
+    }
+
+    /// The whole file behind `descriptor`, if it is a Mach-O file or a universal one.
+    private static func contents(descriptor: Int32) -> [UInt8]? {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_size >= 32 else { return nil }
+        var magic = [UInt8](repeating: 0, count: 4)
+        guard pread(descriptor, &magic, 4, 0) == 4, isMachO(magic) else { return nil }
+
+        var file = [UInt8](repeating: 0, count: Int(info.st_size))
+        guard pread(descriptor, &file, file.count, 0) == file.count else { return nil }
+        return file
     }
 
     private static let thinMagic: [UInt8] = [0xcf, 0xfa, 0xed, 0xfe]

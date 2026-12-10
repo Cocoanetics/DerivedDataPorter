@@ -41,6 +41,9 @@ indirect enum OrderedJSON {
         let bytes: [UInt8]
         var index = 0
 
+        /// The byte at the current position; nil at the end, where a file that is cut off ends.
+        private var current: UInt8? { index < bytes.count ? bytes[index] : nil }
+
         mutating func skipSpace() {
             while index < bytes.count, [0x20, 0x0A, 0x0D, 0x09].contains(bytes[index]) { index += 1 }
         }
@@ -61,14 +64,14 @@ indirect enum OrderedJSON {
                 index += 1
                 var members: [(key: String, value: OrderedJSON)] = []
                 skipSpace()
-                if bytes[index] == UInt8(ascii: "}") { index += 1; return .object(members) }
+                if current == UInt8(ascii: "}") { index += 1; return .object(members) }
                 while true {
                     skipSpace()
                     let key = try stringLiteral()
                     try expect(UInt8(ascii: ":"))
                     members.append((key, try value()))
                     skipSpace()
-                    if bytes[index] == UInt8(ascii: ",") { index += 1; continue }
+                    if current == UInt8(ascii: ",") { index += 1; continue }
                     try expect(UInt8(ascii: "}"))
                     return .object(members)
                 }
@@ -76,11 +79,11 @@ indirect enum OrderedJSON {
                 index += 1
                 var elements: [OrderedJSON] = []
                 skipSpace()
-                if bytes[index] == UInt8(ascii: "]") { index += 1; return .array(elements) }
+                if current == UInt8(ascii: "]") { index += 1; return .array(elements) }
                 while true {
                     elements.append(try value())
                     skipSpace()
-                    if bytes[index] == UInt8(ascii: ",") { index += 1; continue }
+                    if current == UInt8(ascii: ",") { index += 1; continue }
                     try expect(UInt8(ascii: "]"))
                     return .array(elements)
                 }
@@ -101,6 +104,7 @@ indirect enum OrderedJSON {
                 if bytes[index] == UInt8(ascii: "\\") { hasEscape = true; index += 1 }
                 index += 1
             }
+            guard index < bytes.count else { throw PorterError("Unterminated JSON string at byte \(start)") }
             let raw = bytes[start..<index]
             index += 1
             guard hasEscape else { return String(decoding: raw, as: UTF8.self) }

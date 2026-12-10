@@ -31,8 +31,13 @@ enum Relocator {
     ///
     /// Returns the files in which there was nothing to replace, each with its state at that time,
     /// so that the final check need not read them again.
+    ///
+    /// `renewingSignedCode` is for a folder that is not a fresh clone: its programs and libraries
+    /// may have been run, and then they are replaced by patched clones instead of written to.
     @discardableResult
-    static func patchTree(at root: String, mapping: PathMapping, tally: Tally) -> [String: FileStamp] {
+    static func patchTree(
+        at root: String, mapping: PathMapping, tally: Tally, renewingSignedCode: Bool = false
+    ) -> [String: FileStamp] {
         let listing = TreeListing(root: root)
         let files = listing.files
         let hashes = mapping.hashes
@@ -68,7 +73,9 @@ enum Relocator {
                 var replaced =
                     isDatabase
                     ? try SQLitePatcher.patch(databaseAt: file, patterns: patterns, hashes: hashes)
-                    : try FilePatcher.patch(fileAt: file, patterns: patterns, hashes: hashes, tally: tally)
+                    : try FilePatcher.patch(
+                        fileAt: file, patterns: patterns, hashes: hashes, tally: tally,
+                        renewingSignedCode: renewingSignedCode)
                 if !isDatabase, PackedStrings.mayOccur(in: file) {
                     let repacked = try PackedStrings.patch(fileAt: file, patterns: packed)
                     tally.add("packedReplacements", repacked)
@@ -86,7 +93,8 @@ enum Relocator {
             }
         }
         for link in listing.symlinks {
-            if (try? FilePatcher.patch(symlinkAt: link, mapping: mapping)) == true { tally.add("patchedSymlinks") }
+            let isPatched = (try? FilePatcher.patch(symlinkAt: link, mapping: mapping)) == true
+            if isPatched { tally.add("patchedSymlinks") }
         }
         tally.add("scannedFiles", files.count)
         var untouched: [String: FileStamp] = [:]

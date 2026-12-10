@@ -102,9 +102,14 @@ enum FilePatcher {
 
     /// Patches one regular file. Returns the number of replacements; `tally` gets what else was
     /// redone in the file.
+    ///
+    /// With `renewingSignedCode`, a file of signed code is not written to but replaced by a
+    /// patched clone of itself, see `renew(fileAt:)`. That is for a folder whose files may have
+    /// been run where they lie; a fresh clone of a build folder holds none that were.
     @discardableResult
     static func patch(
-        fileAt path: String, patterns: [BytePattern], hashes: PathHashes = PathHashes(), tally: Tally? = nil
+        fileAt path: String, patterns: [BytePattern], hashes: PathHashes = PathHashes(), tally: Tally? = nil,
+        renewingSignedCode: Bool = false
     ) throws -> Int {
         var mayHoldImages = false
         let found =
@@ -115,6 +120,9 @@ enum FilePatcher {
         // Coverage data holds paths compressed, where no search finds them.
         let hasCoverageData = mayHoldImages && CoverageData.isPresent(inFileAt: path)
         guard !found.isEmpty || hasCoverageData else { return 0 }
+        if renewingSignedCode, mayHoldImages, CodeSignature.isPresent(inFileAt: path), renew(fileAt: path) {
+            tally?.add("renewedFiles")
+        }
 
         try rewriting(fileAt: path) { descriptor in
             // Matches come sorted by offset. Neighbours are written together, one block at a time: a
@@ -160,6 +168,44 @@ enum FilePatcher {
             if CodeSignature.rehash(descriptor: descriptor) { tally?.add("resignedFiles") }
         }
         return found.count
+    }
+
+    /// One at a time: two files of a folder must not put the folder's time back over each other.
+    private static let renewal = NSLock()
+
+    /// Puts a clone of a file in its place: the same contents, permissions and times, in a file
+    /// that the system has never run. Returns whether it did.
+    ///
+    /// The system remembers the signature of a program or library it runs, and it remembers it
+    /// for the file, not for the path. Bytes that are replaced in that file no longer hash to
+    /// what the system remembers, even once the signature in the file is redone, and the system
+    /// ends the program the next time it is started. So such a file is left as it is. The file
+    /// that takes its place is the one that is patched, and a program that still runs keeps the
+    /// file it was started from.
+    @discardableResult
+    static func renew(fileAt path: String) -> Bool {
+        let folder = (path as NSString).deletingLastPathComponent
+        let spare = folder + "/.ddporter-" + UUID().uuidString
+        renewal.lock()
+        defer { renewal.unlock() }
+        var file = stat()
+        var parent = stat()
+        guard lstat(path, &file) == 0, file.st_mode & S_IFMT == S_IFREG, lstat(folder, &parent) == 0 else {
+            return false
+        }
+        // Where the volume makes no clones, a copy with all that a clone keeps.
+        guard clonefile(path, spare, 0) == 0 || copyfile(path, spare, nil, copyfile_flags_t(COPYFILE_ALL)) == 0,
+            rename(spare, path) == 0
+        else {
+            unlink(spare)
+            return false
+        }
+        var times = [file.st_atimespec, file.st_mtimespec]
+        utimensat(AT_FDCWD, path, &times, 0)
+        // The folder keeps its time as well: the build system records it for a bundle it made.
+        times = [parent.st_atimespec, parent.st_mtimespec]
+        utimensat(AT_FDCWD, folder, &times, 0)
+        return true
     }
 
     /// Opens a file for writing in place, whatever its permissions, and gives it back its
@@ -212,7 +258,11 @@ func withMappedFile<Result>(at path: String, _ body: (UnsafeRawBufferPointer) th
     let size = Int(info.st_size)
     guard size > 0 else { return nil }
 
-    guard let base = mmap(nil, size, PROT_READ, MAP_PRIVATE, descriptor, 0), base != MAP_FAILED else {
+    // A signed program that was changed in its file since the system ran it no longer hashes to
+    // what the system remembers of it, and the system ends a process that reads such a page
+    // through a mapping. This mapping asks for the bytes as they are.
+    let flags = MAP_PRIVATE | MAP_RESILIENT_CODESIGN
+    guard let base = mmap(nil, size, PROT_READ, flags, descriptor, 0), base != MAP_FAILED else {
         throw PorterError("Cannot map \(path): \(String(cString: strerror(errno)))")
     }
     defer { munmap(base, size) }
