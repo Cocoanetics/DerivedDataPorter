@@ -1,6 +1,11 @@
-# DerivedDataPorter
+> [!WARNING]
+> **EXPERIMENTAL.** DerivedDataPorter relies on undocumented build formats. Its library API
+> and CLI may change without notice, and compatibility with other toolchain versions is not
+> guaranteed. It rewrites build artifacts and adjusts modification times in the destination
+> checkout—read what a command does before running it. Issues and findings are welcome;
+> compatibility promises are not implied.
 
-![Status: experimental](https://img.shields.io/badge/status-experimental-orange)
+# DerivedDataPorter
 
 `ddporter` makes the Xcode build data of one checkout usable from another. It clones a
 DerivedData folder copy-on-write and rewrites every path, signature and hash that ties it to
