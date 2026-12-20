@@ -4,8 +4,8 @@ import Foundation
 struct BuildDatabase {
     private let connection: SQLiteConnection
 
-    init(path: String) throws {
-        connection = try SQLiteConnection(path: path)
+    init(path: String, readOnly: Bool = false) throws {
+        connection = try SQLiteConnection(path: path, readOnly: readOnly)
     }
 
     /// Rule key (kind letter plus name) to stored signature.

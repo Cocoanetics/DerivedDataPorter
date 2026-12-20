@@ -1,5 +1,6 @@
 import ArgumentParser
 import DerivedDataPorter
+import Foundation
 
 struct Relocate: ParsableCommand {
     static let configuration = CommandConfiguration(
@@ -56,7 +57,16 @@ struct Relocate: ParsableCommand {
             """)
     var skipModules = false
 
+    @Option(help: "Read a seed scan index, or write it with --prepare-index-only.")
+    var scanIndex: String?
+
+    @Flag(help: "Write --scan-index for the source seed without cloning or relocating it.")
+    var prepareIndexOnly = false
+
     func validate() throws {
+        if prepareIndexOnly && scanIndex == nil {
+            throw ValidationError("--prepare-index-only requires --scan-index.")
+        }
         guard oldOthers.count == newOthers.count else {
             throw ValidationError("Every --from-other needs a --to-other.")
         }
@@ -74,6 +84,16 @@ struct Relocate: ParsableCommand {
             keepsLogs: keepLogs,
             refreshesModules: !skipModules
         )
-        print(try relocation.run().summary)
+        let indexURL = scanIndex.map { URL(fileURLWithPath: $0) }
+        if prepareIndexOnly, let indexURL {
+            try relocation.prepareIndex(at: indexURL)
+            return
+        }
+        let report = try relocation.run(indexAt: indexURL)
+        print(report.summary)
+        print(
+            "scan: \(report.scannedBytes) bytes, \(report.indexedFiles) indexed files skipped, "
+                + "\(report.patchedFiles) patched files"
+        )
     }
 }

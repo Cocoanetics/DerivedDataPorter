@@ -4,9 +4,12 @@ import Foundation
 enum FilePatcher {
     /// The offsets at which each pattern and each path hash occurs in a file.
     static func matches(
-        of patterns: [BytePattern], hashes: PathHashes = PathHashes(), inFileAt path: String
+        of patterns: [BytePattern], hashes: PathHashes = PathHashes(), inFileAt path: String, tally: Tally? = nil
     ) throws -> [(offset: Int, pattern: BytePattern)] {
-        try withMappedFile(at: path) { matches(of: patterns, hashes: hashes, in: $0) } ?? []
+        try withMappedFile(at: path) {
+            tally?.add("scannedBytes", $0.count)
+            return matches(of: patterns, hashes: hashes, in: $0)
+        } ?? []
     }
 
     private static func matches(
@@ -56,6 +59,12 @@ enum FilePatcher {
     private struct Group {
         var needle: [UInt8]
         var patterns: [BytePattern]
+    }
+
+    /// A negative result for every shared prefix proves no pattern occurs. Positive results
+    /// remain candidates; the index need not allocate every match in a large manifest.
+    static func searchPrefixes(of patterns: [BytePattern]) -> [[UInt8]] {
+        groups(of: patterns).map(\.needle)
     }
 
     /// Two paths on one volume share a long beginning, and so do their JSON spellings. Searching
@@ -114,6 +123,7 @@ enum FilePatcher {
         var mayHoldImages = false
         let found =
             try withMappedFile(at: path) { bytes -> [Match] in
+                tally?.add("scannedBytes", bytes.count)
                 mayHoldImages = MachOFile.mayHoldImages(bytes)
                 return matches(of: patterns, hashes: hashes, in: bytes)
             } ?? []
@@ -270,7 +280,7 @@ func withMappedFile<Result>(at path: String, _ body: (UnsafeRawBufferPointer) th
 }
 
 /// What shows that a file has not been written to, replaced or renamed since it was looked at.
-struct FileStamp: Equatable, Sendable {
+struct FileStamp: Codable, Equatable, Sendable {
     let inode: UInt64
     let size: Int64
     let modified: Int64
@@ -299,7 +309,7 @@ struct TreeListing {
             let path = String(cString: entry.pointee.fts_path)
             switch Int32(entry.pointee.fts_info) {
             case FTS_D:
-                if skipped.contains(URL(fileURLWithPath: path).lastPathComponent) {
+                if skipped.contains((path as NSString).lastPathComponent) {
                     fts_set(stream, entry, FTS_SKIP)
                 } else {
                     directories.append(path)

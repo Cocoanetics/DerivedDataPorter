@@ -14,11 +14,13 @@ enum Relocator {
 
     /// The hashes of moved paths in the names of files the builds below `folders` wrote. Each
     /// folder holds an `XCBuildData` directory that is not patched yet.
-    static func pathHashes(in folders: [String], mapping: PathMapping) -> PathHashes {
+    static func pathHashes(in folders: [String], mapping: PathMapping, readOnly: Bool = false) -> PathHashes {
         var nodes: [[UInt8]] = []
         for folder in folders {
             let path = folder + "/XCBuildData/build.db"
-            guard FileManager.default.fileExists(atPath: path), let database = try? BuildDatabase(path: path) else {
+            guard FileManager.default.fileExists(atPath: path),
+                let database = try? BuildDatabase(path: path, readOnly: readOnly)
+            else {
                 continue
             }
             nodes += (try? database.nodePaths()) ?? []
@@ -36,15 +38,17 @@ enum Relocator {
     /// may have been run, and then they are replaced by patched clones instead of written to.
     @discardableResult
     static func patchTree(
-        at root: String, mapping: PathMapping, tally: Tally, renewingSignedCode: Bool = false
+        at root: String, mapping: PathMapping, tally: Tally, renewingSignedCode: Bool = false,
+        index: ScanIndex? = nil, sourceRoot: String? = nil
     ) -> [String: FileStamp] {
         let listing = TreeListing(root: root)
         let files = listing.files
         let hashes = mapping.hashes
         let patterns = mapping.bytePatterns
+        let scanIndex = index.flatMap { $0.supports(patterns + hashes.patterns) ? $0 : nil }
         let packed = PackedStrings.patterns(for: mapping.pairs.filter { $0.old != $0.new })
         let stamps = Slots<FileStamp>(count: files.count)
-        DispatchQueue.concurrentPerform(iterations: files.count) { index in
+        ScanPool.perform(iterations: files.count) { index in
             do {
                 var file = files[index]
                 let name = (file as NSString).lastPathComponent
@@ -70,12 +74,19 @@ enum Relocator {
                     return
                 }
                 let isDatabase = kind == .database
+                let skipScan =
+                    !isDatabase
+                    && scanIndex?.canSkip(
+                        file: file, root: root, sourceRoot: sourceRoot) == true
+                if skipScan { tally.add("indexedFiles") }
                 var replaced =
                     isDatabase
                     ? try SQLitePatcher.patch(databaseAt: file, patterns: patterns, hashes: hashes)
-                    : try FilePatcher.patch(
-                        fileAt: file, patterns: patterns, hashes: hashes, tally: tally,
-                        renewingSignedCode: renewingSignedCode)
+                    : skipScan
+                        ? 0
+                        : try FilePatcher.patch(
+                            fileAt: file, patterns: patterns, hashes: hashes, tally: tally,
+                            renewingSignedCode: renewingSignedCode)
                 if !isDatabase, PackedStrings.mayOccur(in: file) {
                     let repacked = try PackedStrings.patch(fileAt: file, patterns: packed)
                     tally.add("packedReplacements", repacked)
@@ -131,15 +142,15 @@ enum Relocator {
     /// leaves as it is, is listed only if `includesProfiles` is set.
     static func leftovers(
         at root: String, patterns: [BytePattern], packed: [PackedStrings.Pattern] = [],
-        untouched: [String: FileStamp] = [:], includesProfiles: Bool = true
+        untouched: [String: FileStamp] = [:], includesProfiles: Bool = true, scanTally: Tally? = nil
     ) -> [String] {
         let files = TreeListing(root: root).files
         let tally = Tally()
-        DispatchQueue.concurrentPerform(iterations: files.count) { index in
+        ScanPool.perform(iterations: files.count) { index in
             let file = files[index]
             if let stamp = untouched[file], stamp == FileStamp(path: file) { return }
             if !includesProfiles, CoverageData.isProfile(fileAt: file) { return }
-            if let found = try? FilePatcher.matches(of: patterns, inFileAt: file), !found.isEmpty {
+            if let found = try? FilePatcher.matches(of: patterns, inFileAt: file, tally: scanTally), !found.isEmpty {
                 tally.note(file)
             } else if PackedStrings.mayOccur(in: file),
                 let found = try? PackedStrings.matches(of: packed, inFileAt: file), !found.isEmpty
@@ -178,7 +189,7 @@ enum Relocator {
     static func syncSourceTimes(from oldRoot: String, to newRoot: String, tally: Tally) {
         let listing = TreeListing(root: newRoot, skipping: [".git", ".build", "DerivedData", ".worktrees"])
         let files = listing.files
-        DispatchQueue.concurrentPerform(iterations: files.count) { index in
+        ScanPool.perform(iterations: files.count) { index in
             let newPath = files[index]
             // A worktree's `.git` is a file pointing at its own metadata.
             guard !newPath.hasSuffix("/.git") else { return }
