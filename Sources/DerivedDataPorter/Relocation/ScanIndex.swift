@@ -25,14 +25,16 @@ struct ScanIndex: Codable, Sendable {
         let stamps = Slots<FileStamp>(count: files.count)
         // Context and sibling rules depend on the destination. Index raw occurrences so a
         // destination can never turn a cached negative into a match.
-        let raw = patterns.map { BytePattern(old: $0.old, new: $0.old) }
+        let prefixes = FilePatcher.searchPrefixes(of: patterns)
         ScanPool.perform(iterations: files.count) { index in
             let file = files[index]
             let before = FileStamp(path: file)
             let absent = try? withMappedFile(at: file) { bytes in
                 // Compressed coverage paths need patching even without a plain byte match.
-                !MachOFile.mayHoldImages(bytes)
-                    && FilePatcher.matches(of: raw, hashes: PathHashes(), in: bytes).isEmpty
+                guard !MachOFile.mayHoldImages(bytes), let base = bytes.baseAddress else { return false }
+                return !prefixes.contains { prefix in
+                    memmem(base, bytes.count, prefix, prefix.count) != nil
+                }
             }
             if absent == true, let before, before == FileStamp(path: file) { stamps.set(index, before) }
         }

@@ -12,7 +12,7 @@ enum FilePatcher {
         } ?? []
     }
 
-    static func matches(
+    private static func matches(
         of patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer
     ) -> [(offset: Int, pattern: BytePattern)] {
         guard let base = bytes.baseAddress else { return [] }
@@ -59,6 +59,12 @@ enum FilePatcher {
     private struct Group {
         var needle: [UInt8]
         var patterns: [BytePattern]
+    }
+
+    /// A negative result for every shared prefix proves no pattern occurs. Positive results
+    /// remain candidates; the index need not allocate every match in a large manifest.
+    static func searchPrefixes(of patterns: [BytePattern]) -> [[UInt8]] {
+        groups(of: patterns).map(\.needle)
     }
 
     /// Two paths on one volume share a long beginning, and so do their JSON spellings. Searching
