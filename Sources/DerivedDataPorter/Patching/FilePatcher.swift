@@ -4,12 +4,15 @@ import Foundation
 enum FilePatcher {
     /// The offsets at which each pattern and each path hash occurs in a file.
     static func matches(
-        of patterns: [BytePattern], hashes: PathHashes = PathHashes(), inFileAt path: String
+        of patterns: [BytePattern], hashes: PathHashes = PathHashes(), inFileAt path: String, tally: Tally? = nil
     ) throws -> [(offset: Int, pattern: BytePattern)] {
-        try withMappedFile(at: path) { matches(of: patterns, hashes: hashes, in: $0) } ?? []
+        try withMappedFile(at: path) {
+            tally?.add("scannedBytes", $0.count)
+            return matches(of: patterns, hashes: hashes, in: $0)
+        } ?? []
     }
 
-    private static func matches(
+    static func matches(
         of patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer
     ) -> [(offset: Int, pattern: BytePattern)] {
         guard let base = bytes.baseAddress else { return [] }
@@ -114,6 +117,7 @@ enum FilePatcher {
         var mayHoldImages = false
         let found =
             try withMappedFile(at: path) { bytes -> [Match] in
+                tally?.add("scannedBytes", bytes.count)
                 mayHoldImages = MachOFile.mayHoldImages(bytes)
                 return matches(of: patterns, hashes: hashes, in: bytes)
             } ?? []
@@ -270,7 +274,7 @@ func withMappedFile<Result>(at path: String, _ body: (UnsafeRawBufferPointer) th
 }
 
 /// What shows that a file has not been written to, replaced or renamed since it was looked at.
-struct FileStamp: Equatable, Sendable {
+struct FileStamp: Codable, Equatable, Sendable {
     let inode: UInt64
     let size: Int64
     let modified: Int64

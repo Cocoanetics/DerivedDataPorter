@@ -52,7 +52,7 @@ enum IndexStoreRelocator {
                 && !caches.isDisjoint(with: file.dropFirst(root.count).split(separator: "/"))
         }
         let unaffected = Slots<Bool>(count: cached.count)
-        DispatchQueue.concurrentPerform(iterations: cached.count) { index in
+        ScanPool.perform(iterations: cached.count) { index in
             guard cached[index].hasSuffix(".swiftmodule") else { return }
             let found = try? FilePatcher.matches(of: mapping.patterns, hashes: mapping.hashes, inFileAt: cached[index])
             if found?.isEmpty == true { unaffected.set(index, true) }

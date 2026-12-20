@@ -7,7 +7,7 @@ import Foundation
 ///         oldBuildFolder: seed + "/.build", newBuildFolder: checkout + "/.build"
 ///     ).run()
 ///
-/// `run()` blocks and spreads the work over all cores, so call it off the main actor. When it
+/// `run()` blocks and shares a bounded utility pool with other relocations, so call it off the main actor. When it
 /// throws, remove the new build folder and build from nothing.
 public struct Relocation: Sendable {
     let oldWorktree: String
@@ -82,9 +82,20 @@ public struct Relocation: Sendable {
         self.newFolder = newFolder
     }
 
+    /// Index an immutable seed before publishing it. Use a representative destination with
+    /// the same slot layout; a consumer with additional patterns safely falls back to scanning.
+    /// Keep the index outside the build tree and pin the seed while capturing and consuming it.
+    public func prepareIndex(at url: URL) throws {
+        var mapping = mapping
+        let folders = intermediatesFolders().map { oldDerivedData + $0.dropFirst(newDerivedData.count) }
+        mapping.hashes = Relocator.pathHashes(in: folders, mapping: mapping)
+        let index = ScanIndex.capture(root: oldDerivedData, patterns: mapping.bytePatterns + mapping.hashes.patterns)
+        try JSONEncoder().encode(index).write(to: url, options: .atomic)
+    }
+
     /// Clones and patches the build folder. Throws a `PorterError` if the destination exists or
     /// the folder cannot be copied; everything it merely could not reproduce is in the report.
-    public func run() throws -> Report {
+    public func run(indexAt indexURL: URL? = nil) throws -> Report {
         var report = Report()
         let start = Date()
         if clones {
@@ -124,8 +135,11 @@ public struct Relocation: Sendable {
         let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping)
         finish("caches")
         // What was cloned just now has never run. A folder that was there already may have.
+        let index = indexURL.flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode(ScanIndex.self, from: $0) }
         let untouched = Relocator.patchTree(
-            at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones)
+            at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
+            index: clones ? index : nil, sourceRoot: oldDerivedData)
         finish("files")
         if alignsSourceTimes {
             // Before the modules: a module is only emitted again if its sources are as they were built.
@@ -169,7 +183,8 @@ public struct Relocation: Sendable {
         report.leftovers = Relocator.leftovers(
             at: newDerivedData,
             patterns: PathMapping.patterns(finding: moved) + mapping.relativePatterns,
-            packed: PackedStrings.patterns(finding: moved), untouched: untouched, includesProfiles: false)
+            packed: PackedStrings.patterns(finding: moved), untouched: untouched, includesProfiles: false,
+            scanTally: tally)
         finish("leftovers")
         report.tally = tally
         // SDK modules inside the folder get names that hash its path; see Docs/Modules.md.
@@ -235,6 +250,12 @@ extension Relocation {
 extension Relocation {
     /// What a relocation did, and what it could not do.
     public struct Report: Sendable {
+        /// Bytes searched for plain path patterns during patching and final verification.
+        /// Does not include SQLite queries, packed decoding, or seed index preparation.
+        public var scannedBytes: Int { tally["scannedBytes"] }
+        public var patchedFiles: Int { tally["patchedFiles"] }
+        public var indexedFiles: Int { tally["indexedFiles"] }
+
         /// Signatures and hashes that were recomputed for the new paths.
         public var recomputedSignatures: Int { signatures.rewritten + buildRecords.rewritten }
 
