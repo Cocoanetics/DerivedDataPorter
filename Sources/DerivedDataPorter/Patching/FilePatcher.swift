@@ -309,7 +309,7 @@ struct TreeListing {
             let path = String(cString: entry.pointee.fts_path)
             switch Int32(entry.pointee.fts_info) {
             case FTS_D:
-                if skipped.contains(URL(fileURLWithPath: path).lastPathComponent) {
+                if skipped.contains((path as NSString).lastPathComponent) {
                     fts_set(stream, entry, FTS_SKIP)
                 } else {
                     directories.append(path)
