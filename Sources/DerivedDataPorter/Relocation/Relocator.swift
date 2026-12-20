@@ -14,11 +14,13 @@ enum Relocator {
 
     /// The hashes of moved paths in the names of files the builds below `folders` wrote. Each
     /// folder holds an `XCBuildData` directory that is not patched yet.
-    static func pathHashes(in folders: [String], mapping: PathMapping) -> PathHashes {
+    static func pathHashes(in folders: [String], mapping: PathMapping, readOnly: Bool = false) -> PathHashes {
         var nodes: [[UInt8]] = []
         for folder in folders {
             let path = folder + "/XCBuildData/build.db"
-            guard FileManager.default.fileExists(atPath: path), let database = try? BuildDatabase(path: path) else {
+            guard FileManager.default.fileExists(atPath: path),
+                let database = try? BuildDatabase(path: path, readOnly: readOnly)
+            else {
                 continue
             }
             nodes += (try? database.nodePaths()) ?? []

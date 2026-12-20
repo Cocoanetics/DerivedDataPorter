@@ -20,7 +20,7 @@ struct ScanIndex: Codable, Sendable {
         return true
     }
 
-    static func capture(root: String, patterns: [BytePattern]) -> ScanIndex {
+    static func capture(root: String, patterns: [BytePattern], hashes: PathHashes = PathHashes()) -> ScanIndex {
         let files = TreeListing(root: root).files
         let stamps = Slots<FileStamp>(count: files.count)
         // Context and sibling rules depend on the destination. Index raw occurrences so a
@@ -34,7 +34,7 @@ struct ScanIndex: Codable, Sendable {
                 guard !MachOFile.mayHoldImages(bytes), let base = bytes.baseAddress else { return false }
                 return !prefixes.contains { prefix in
                     memmem(base, bytes.count, prefix, prefix.count) != nil
-                }
+                } && hashes.matches(in: bytes).isEmpty
             }
             if absent == true, let before, before == FileStamp(path: file) { stamps.set(index, before) }
         }
@@ -42,6 +42,6 @@ struct ScanIndex: Codable, Sendable {
         for (file, stamp) in zip(files, stamps.all) {
             if let stamp { absent[String(file.dropFirst(root.count))] = stamp }
         }
-        return ScanIndex(patterns: Set(patterns.map { Data($0.old) }), absent: absent)
+        return ScanIndex(patterns: Set((patterns + hashes.patterns).map { Data($0.old) }), absent: absent)
     }
 }

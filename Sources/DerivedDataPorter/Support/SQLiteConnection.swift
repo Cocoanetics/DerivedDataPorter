@@ -16,9 +16,10 @@ final class SQLiteConnection {
     private let path: String
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(path: String) throws {
+    init(path: String, readOnly: Bool = false) throws {
         self.path = path
-        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+        guard sqlite3_open_v2(path, &handle, readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE, nil) == SQLITE_OK
+        else {
             // SQLite hands out a connection even for a file it cannot open. It is closed here and
             // forgotten: `deinit` runs for an initializer that throws as well, and a connection
             // that is closed twice takes along whichever one was given its memory in between.

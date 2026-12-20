@@ -87,9 +87,9 @@ public struct Relocation: Sendable {
     /// Keep the index outside the build tree and pin the seed while capturing and consuming it.
     public func prepareIndex(at url: URL) throws {
         var mapping = mapping
-        let folders = intermediatesFolders().map { oldDerivedData + $0.dropFirst(newDerivedData.count) }
-        mapping.hashes = Relocator.pathHashes(in: folders, mapping: mapping)
-        let index = ScanIndex.capture(root: oldDerivedData, patterns: mapping.bytePatterns + mapping.hashes.patterns)
+        let folders = intermediatesFolders(at: oldDerivedData)
+        mapping.hashes = Relocator.pathHashes(in: folders, mapping: mapping, readOnly: true)
+        let index = ScanIndex.capture(root: oldDerivedData, patterns: mapping.bytePatterns, hashes: mapping.hashes)
         try JSONEncoder().encode(index).write(to: url, options: .atomic)
     }
 
@@ -112,7 +112,7 @@ public struct Relocation: Sendable {
 
         let patchStart = Date()
         let tally = Tally()
-        let intermediates = intermediatesFolders()
+        let intermediates = intermediatesFolders(at: newDerivedData)
         renamePluginOutputs()
         // Read before anything is patched: the build databases still name every file as it was built.
         var mapping = mapping
@@ -214,8 +214,9 @@ extension Relocation {
     ///
     /// Xcode's DerivedData has them under `Build`; the scratch folder of `swift build`, which uses
     /// the same build engine, has them under `out`.
-    private func intermediatesFolders() -> [String] {
-        buildRoots.flatMap { root in ["Build", "out"].map { root + "/" + $0 + "/Intermediates.noindex" } }
+    private func intermediatesFolders(at root: String) -> [String] {
+        let roots = [root, root + "/DerivedData"].flatMap { [$0, $0 + "/Index.noindex"] }
+        return roots.flatMap { root in ["Build", "out"].map { root + "/" + $0 + "/Intermediates.noindex" } }
             .filter { FileManager.default.fileExists(atPath: $0 + "/XCBuildData") }
     }
 

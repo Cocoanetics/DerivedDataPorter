@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 
@@ -60,6 +61,37 @@ struct ScanIndexTests {
             #expect(
                 text(try contents(of: folder + "/BuildB/paths"))
                     == text(try contents(of: folder + "/BuildC/paths")))
+        }
+    }
+
+    @Test("Index preparation reads path hashes from the seed before the destination exists")
+    func sourceHashes() throws {
+        try withScratchFolder { folder in
+            let source = folder + "/AppA", target = folder + "/AppB"
+            let build = folder + "/BuildA"
+            let data = build + "/out/Intermediates.noindex/XCBuildData"
+            for path in [source, target, data] {
+                try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            }
+            let node = source + "/main.c"
+            let hash = Insecure.MD5.hash(data: Data(node.utf8)).map { String(format: "%02x", $0) }.joined()
+            try makeBuildDatabase(
+                at: data + "/build.db",
+                rules: [
+                    .init(key: bytes("N" + node), signature: 0, value: [0x03]),
+                    .init(key: bytes("N" + build + "/main-" + hash + ".o"), signature: 0, value: [0x08]),
+                ])
+            let relocation = try Relocation(
+                oldWorktree: source, newWorktree: target,
+                oldBuildFolder: build, newBuildFolder: folder + "/BuildB")
+            let url = URL(fileURLWithPath: folder + "/index.json")
+            try relocation.prepareIndex(at: url)
+            let index = try JSONDecoder().decode(ScanIndex.self, from: Data(contentsOf: url))
+            #expect(index.patterns.contains(Data(bytes("-" + hash))))
+            let readOnly = try SQLiteConnection(path: data + "/build.db", readOnly: true)
+            #expect(throws: PorterError.self) {
+                try readOnly.execute("CREATE TABLE must_not_write (value TEXT)")
+            }
         }
     }
 
