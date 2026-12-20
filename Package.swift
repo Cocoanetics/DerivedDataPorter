@@ -9,11 +9,16 @@ let package = Package(
         .executable(name: "ddporter", targets: ["ddporter"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.5.0")
+        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.5.0"),
+        // Share the C module with consumers that use SQLiteKit.
+        .package(url: "https://github.com/stephencelis/CSQLite", exact: "3.50.4"),
     ],
     targets: [
-        // Everything a relocation does. No dependencies beyond the system's.
-        .target(name: "DerivedDataPorter"),
+        // Everything a relocation does.
+        .target(
+            name: "DerivedDataPorter",
+            dependencies: [.product(name: "SQLiteSwiftCSQLite", package: "CSQLite")]
+        ),
         .executableTarget(
             name: "ddporter",
             dependencies: [
@@ -24,7 +29,10 @@ let package = Package(
         .testTarget(
             name: "DerivedDataPorterTests",
             // The tool is run by the tests, so it is built for them.
-            dependencies: ["DerivedDataPorter", "ddporter"],
+            dependencies: [
+                "DerivedDataPorter", "ddporter",
+                .product(name: "SQLiteSwiftCSQLite", package: "CSQLite"),
+            ],
             // What llbuild and the compilers compute themselves; Scripts/test-fixtures.py writes them.
             resources: [.copy("Fixtures")]
         ),

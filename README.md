@@ -173,7 +173,9 @@ nothing the two builds take 223 s and 198 s.
 ## As a library
 
 The package also offers everything the command does as a library, `DerivedDataPorter`, which
-depends on nothing but the system (Foundation, CryptoKit, SQLite):
+uses Foundation and CryptoKit, plus vendored SQLite through `SQLiteSwiftCSQLite`
+(CSQLite 3.50.4). Sharing this C module with SQLiteKit consumers avoids mixing
+the system and vendored SQLite headers:
 
 ```swift
 .package(url: "<this repository>", branch: "main")

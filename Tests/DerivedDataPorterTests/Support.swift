@@ -1,5 +1,5 @@
 import Foundation
-import SQLite3
+import SQLiteSwiftCSQLite
 import Testing
 
 @testable import DerivedDataPorter

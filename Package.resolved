@@ -1,6 +1,15 @@
 {
-  "originHash" : "f7eaec6705320df5fe7c181b8e5f60cf7fb2358a8370164f2ab795446ad065b6",
+  "originHash" : "b8cba43c81ade8ead90346654777c5d86ef058123a8a443b5166eabb1c13c89f",
   "pins" : [
+    {
+      "identity" : "csqlite",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/stephencelis/CSQLite",
+      "state" : {
+        "revision" : "bdb5580e54cdf49251b365ea34e2651199473240",
+        "version" : "3.50.4"
+      }
+    },
     {
       "identity" : "swift-argument-parser",
       "kind" : "remoteSourceControl",

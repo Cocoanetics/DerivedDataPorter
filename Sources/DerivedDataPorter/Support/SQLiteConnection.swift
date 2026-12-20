@@ -1,5 +1,5 @@
 import Foundation
-import SQLite3
+import SQLiteSwiftCSQLite
 
 /// A thin wrapper around a SQLite handle, binary-safe for text and blob values.
 final class SQLiteConnection {
