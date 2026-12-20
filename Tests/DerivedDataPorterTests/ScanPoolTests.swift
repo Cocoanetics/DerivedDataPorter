@@ -34,4 +34,16 @@ struct ScanPoolTests {
         #expect(activity.peak > 0)
         #expect(activity.peak <= ScanPool.workerCount)
     }
+
+    @Test("Work started from a worker and from many busy callers completes")
+    func nestedAndCrowded() {
+        let activity = Activity()
+        DispatchQueue.concurrentPerform(iterations: 64) { _ in
+            ScanPool.perform(iterations: 4) { _ in
+                ScanPool.perform(iterations: 256) { _ in activity.run() }
+            }
+        }
+        #expect(activity.completed == 64 * 4 * 256)
+        #expect(activity.peak <= ScanPool.workerCount)
+    }
 }
