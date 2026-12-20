@@ -263,7 +263,26 @@ struct PathMapping: Sendable {
     /// A folder that moves itself is not counted as a neighbour. Its own, longer pair replaces
     /// its path, and where only its name is written, that changes with the name it begins with.
     static func folderPairs(_ folders: [(old: String, new: String)]) -> [Pair] {
-        folders.map { folder in
+        // Xcode standardizes /private/var to /var even when its invocation
+        // used POSIX canonical paths. Keep both spellings: a basename alone
+        // cannot relocate a checkout whose parent also moved.
+        func standardized(_ path: String) -> String {
+            var existing = URL(fileURLWithPath: path)
+            var missing: [String] = []
+            while existing.path != "/", !FileManager.default.fileExists(atPath: existing.path) {
+                missing.append(existing.lastPathComponent)
+                existing.deleteLastPathComponent()
+            }
+            return missing.reversed().reduce(existing.standardizedFileURL) { $0.appendingPathComponent($1) }.path
+        }
+        let folders = folders.flatMap { folder in
+            let alias = (old: standardized(folder.old), new: standardized(folder.new))
+            guard alias.old != folder.old, alias.new != folder.new,
+                alias.old.utf8.count == alias.new.utf8.count
+            else { return [folder] }
+            return [folder, alias]
+        }
+        return folders.map { folder in
             Pair(
                 old: folder.old, new: folder.new,
                 siblings: .init(

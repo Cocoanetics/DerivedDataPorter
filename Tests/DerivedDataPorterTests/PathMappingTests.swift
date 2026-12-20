@@ -5,6 +5,19 @@ import Testing
 
 @Suite("Path mapping")
 struct PathMappingTests {
+    @Test("Canonical and Xcode alias paths relocate parents in both spellings")
+    func canonicalAliases() throws {
+        let old = "/private/var/tmp/porter-old/App-agent-01"
+        let new = "/private/var/tmp/porter-new/App-agent-02"
+        let pairs = PathMapping.folderPairs([(old: old, new: new)])
+        let mapping = try PathMapping(pairs: pairs)
+        for (from, to) in [(old, new), (String(old.dropFirst(8)), String(new.dropFirst(8)))] {
+            #expect(mapping.replacing(in: from + "/Sources/main.swift") == to + "/Sources/main.swift")
+            #expect(mapping.reversing(in: to + "/Sources/main.swift") == from + "/Sources/main.swift")
+            #expect(PathMapping.patterns(finding: pairs).contains { text($0.old) == from })
+        }
+    }
+
     /// A package stands beside each of the two checkouts under a name that begins with theirs.
     private let beside = BytePattern.Siblings(ofOld: [bytes("Shared")], ofNew: [bytes("Shared")])
 
@@ -295,7 +308,7 @@ struct PathMappingTests {
             }
             let pairs = PathMapping.folderPairs([
                 (root + "/AppA", root + "/AppB"), (root + "/AppA-build", root + "/AppB-build"),
-            ])
+            ]).filter { $0.old.hasPrefix(root + "/") }
             #expect(pairs.map(\.old) == [root + "/AppA", root + "/AppA-build"])
             #expect(pairs.map(\.new) == [root + "/AppB", root + "/AppB-build"])
             #expect(pairs[0].siblings.ofOld.map(text) == ["Shared"])
