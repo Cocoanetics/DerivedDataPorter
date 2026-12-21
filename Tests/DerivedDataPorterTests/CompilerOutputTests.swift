@@ -255,6 +255,39 @@ struct CompilerOutputTests {
         }
     }
 
+    @Test("A large universal program is signed for what it holds once its paths are replaced")
+    func largeUniversalSignature() throws {
+        try withScratchFolder { root in
+            // Pages are hashed a few at a time: several megabytes of data make many such reads.
+            let source = """
+                #include <stdio.h>
+                static const char filler[6 * 1024 * 1024] = {1};
+                int main(int count, char **arguments) {
+                    puts(__FILE__);
+                    return filler[count * 4096] == 7;
+                }
+
+                """
+            let (old, new, mapping) = try checkouts(in: root, source: source, named: "main.c")
+            try tool(
+                "clang", ["-arch", "arm64", "-arch", "x86_64", old + "/Sources/main.c", "-o", "build/main"], in: old)
+            // The linker signs only the slice for this processor.
+            let verify = ["--verify", "--strict", "--arch", "arm64"]
+            #expect(try output(of: "/usr/bin/codesign", verify + [old + "/build/main"]).status == 0)
+            let program = new + "/build/main"
+            try Relocator.clone(from: old + "/build/main", to: program)
+            #expect(try contents(of: program).count > 12 * 1024 * 1024)
+            let tally = Tally()
+            #expect(try FilePatcher.patch(fileAt: program, patterns: mapping.bytePatterns, tally: tally) >= 2)
+            #expect(tally["resignedFiles"] == 1)
+            try #require(try output(of: "/usr/bin/codesign", verify + [program]).status == 0)
+            #expect(CodeSignature.isPresent(inFileAt: program))
+            let ran = try output(of: program, [])
+            #expect(ran.status == 0, "ended with \(ran.status) \(ran.errors)")
+            #expect(ran.output == new + "/Sources/main.c\n")
+        }
+    }
+
     @Test("In a folder that is patched where it lies, a program that has run gets a file of its own")
     func programThatRuns() throws {
         try withScratchFolder { root in
