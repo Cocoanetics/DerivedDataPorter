@@ -16,6 +16,18 @@ enum ScanPool {
     enum Priority: Sendable {
         case foreground
         case background
+
+        /// The QoS helpers run at. A relocation is the critical path of whoever waits for the
+        /// build folder, so its helpers run at user-initiated QoS: at utility QoS macOS keeps them
+        /// mostly on the efficiency cores, which made a relocation of an 11 GB SwiftPM build take
+        /// three times as long on a Mac Studio (files 53 s instead of 12 s). Background work,
+        /// such as preparing a scan index, stays at utility QoS.
+        var helperQoS: DispatchQoS.QoSClass {
+            switch self {
+            case .foreground: .userInitiated
+            case .background: .utility
+            }
+        }
     }
 
     static let workerCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
@@ -35,7 +47,7 @@ enum ScanPool {
         defer { if priority == .foreground { workers.endForeground() } }
         let job = Job(iterations: iterations, chunks: chunks, priority: priority, body: body)
         for _ in 0..<min(workerCount, chunks) - 1 {
-            DispatchQueue.global(qos: .utility).async { job.help(workers) }
+            DispatchQueue.global(qos: priority.helperQoS).async { job.help(workers) }
         }
         while workers.acquire(for: priority, waiting: true) {
             defer { workers.release(for: priority) }

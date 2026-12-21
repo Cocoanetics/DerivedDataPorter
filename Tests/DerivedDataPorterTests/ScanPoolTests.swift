@@ -24,6 +24,29 @@ struct ScanPoolTests {
         }
     }
 
+    @Test("A relocation's helpers run on the performance cores; background work does not")
+    func helperQoS() {
+        #expect(ScanPool.Priority.foreground.helperQoS == .userInitiated)
+        #expect(ScanPool.Priority.background.helperQoS == .utility)
+    }
+
+    @Test("Foreground helpers really run at user-initiated QoS")
+    func foregroundHelpersRunAtUserInitiated() {
+        final class Seen: @unchecked Sendable {
+            let lock = NSLock()
+            var classes = Set<UInt32>()
+        }
+        let seen = Seen()
+        // Many chunks, so helpers start; record the QoS of every thread that runs one.
+        ScanPool.perform(iterations: 128 * 64) { _ in
+            let qos = qos_class_self()
+            seen.lock.withLock { _ = seen.classes.insert(qos.rawValue) }
+            Thread.sleep(forTimeInterval: 0.00001)
+        }
+        #expect(!seen.classes.contains(QOS_CLASS_UTILITY.rawValue))
+        #expect(!seen.classes.contains(QOS_CLASS_BACKGROUND.rawValue))
+    }
+
     @Test("Concurrent trees share one worker limit and complete every file")
     func sharedLimit() {
         let activity = Activity()
