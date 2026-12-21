@@ -178,9 +178,21 @@ public struct Relocation: Sendable {
         try monitor.checkCancellation()
         // What was cloned just now has never run. A folder that was there already may have.
         let index = indexURL.flatMap { try? Data(contentsOf: $0) }.flatMap { try? ScanIndex(data: $0) }
+        // The check looks for the paths themselves, absolute, relative to a folder above them and
+        // packed, which is what it promises, not for the shorter patterns derived from them.
+        let moved = Array(mapping.pairs.prefix(movedPaths))
+        let searched = PathMapping.patterns(finding: moved) + mapping.relativePatterns
+        let packed = PackedStrings.patterns(finding: moved)
+        let packedHitsHold = index?.supports(packed: packed) == true
+        // Where the index recorded every place a searched path can stand, the patched files are
+        // looked at only there, right after each is patched.
+        let isTargeted = !verifiesAll && index?.covers(searched) == true
         let patched = Relocator.patchTree(
             at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
-            index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing, monitor: monitor)
+            index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing,
+            check: isTargeted
+                ? Relocator.RecordedCheck(patterns: searched, packed: packed, packedHitsHold: packedHitsHold) : nil,
+            monitor: monitor)
         finish("files")
         try monitor.checkCancellation()
         if alignsSourceTimes {
@@ -232,18 +244,11 @@ public struct Relocation: Sendable {
         try monitor.checkCancellation()
         report.patchDuration = Date().timeIntervalSince(patchStart)
 
-        // The check looks for the paths themselves, absolute, relative to a folder above them and
-        // packed, which is what it promises, not for the shorter patterns derived from them.
-        let moved = Array(mapping.pairs.prefix(movedPaths))
-        let searched = PathMapping.patterns(finding: moved) + mapping.relativePatterns
-        let packed = PackedStrings.patterns(finding: moved)
-        // Where the index recorded every place a searched path can stand, the patched files are
-        // looked at only there.
-        let isTargeted = !verifiesAll && index?.covers(searched) == true
+        // A patched file that is still as it was when it was checked is not read again.
         report.leftovers = Relocator.leftovers(
             at: newDerivedData, patterns: searched, packed: packed, untouched: patched.untouched,
             recorded: isTargeted ? patched.recorded : [:], reach: patched.reach,
-            packedHitsHold: index?.supports(packed: packed) == true, includesProfiles: false,
+            packedHitsHold: packedHitsHold, includesProfiles: false,
             scanTally: tally, listing: listing, monitor: monitor)
         finish("leftovers")
         try monitor.checkCancellation()
