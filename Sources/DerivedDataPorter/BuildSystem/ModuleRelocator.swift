@@ -62,10 +62,12 @@ enum ModuleRelocator {
     ///     `.swiftpm/xcode` of a package that Xcode built, is made for the compiler to start in
     ///     and removed again.
     ///   - oldPath: Where a file of the new location was when the folder was built.
+    ///   - listing: What is below `root`; the modules the step renames are noted in it. Without it
+    ///     the step walks the tree.
     ///   - isCancelled: Asked before each compiler run and between the parts. Once it is true, no
     ///     further compiler runs, no module is placed and the outcome is incomplete.
     static func relocate(
-        buildData: [String], root: String, oldPath: @Sendable (String) -> String,
+        buildData: [String], root: String, oldPath: @Sendable (String) -> String, listing: TreeListing? = nil,
         isCancelled: @Sendable () -> Bool = { false }
     ) -> Outcome {
         var outcome = Outcome()
@@ -143,15 +145,24 @@ enum ModuleRelocator {
         // 2. The precompiled modules under their new names. Each stays one file, and its old name
         // becomes a link to it: other precompiled modules and the debug information of every object
         // file go on using the old name, and Clang refuses a module that it finds in two files.
+        let listing = listing ?? TreeListing(root: root)
         var failedRenames: Set<String> = []
+        var moved: [String: String] = [:]
+        var linked: [String] = []
         for rename in plans.flatMap(\.plan.renames) where !FileManager.default.fileExists(atPath: rename.new) {
-            if move(rename.old, to: rename.new, below: root) {
+            if let moving = move(rename.old, to: rename.new, below: root) {
                 outcome.renamedModules += 1
+                // A link may lead there by `..`; the listing has every path as the tree has it.
+                let file = URL(fileURLWithPath: moving).standardized.path
+                // A file that an earlier rename here gave its name keeps the name it was listed with.
+                moved[moved.first(where: { $0.value == file })?.key ?? file] = rename.new
+                linked.append(file)
             } else {
                 failedRenames.insert(rename.new)
             }
         }
         let missing = failedRenames
+        listing.update(renamedFiles: moved, addedSymlinks: linked)
 
         // 3. The modules, emitted while every module they import is still the one of the old build.
         let emitted = Slots<Emitted>(count: plans.count)
@@ -182,7 +193,7 @@ enum ModuleRelocator {
         guard !isCancelled() else { return outcome }
 
         // 4. Each module in place of the old one and of its copies, with the size llbuild remembers.
-        let candidates = moduleFiles(below: root)
+        let candidates = moduleFiles(in: listing)
         for ((build, plan), result) in zip(plans, emitted.all) {
             switch result {
             case .module(let module)?:
@@ -890,10 +901,10 @@ extension ModuleRelocator {
         return .placed(changed)
     }
 
-    /// Every Swift module file below `root`, by size.
-    private static func moduleFiles(below root: String) -> [Int: [String]] {
+    /// Every Swift module file of a listing, by size.
+    private static func moduleFiles(in listing: TreeListing) -> [Int: [String]] {
         var result: [Int: [String]] = [:]
-        for file in TreeListing(root: root).files where file.hasSuffix(".swiftmodule") {
+        for file in listing.files where file.hasSuffix(".swiftmodule") {
             var info = stat()
             if lstat(file, &info) == 0 { result[Int(info.st_size), default: []].append(file) }
         }
@@ -901,9 +912,10 @@ extension ModuleRelocator {
     }
 
     /// Gives a file of the build folder a new name and leaves the old name as a link to it.
-    private static func move(_ old: String, to new: String, below root: String) -> Bool {
+    /// Returns where the file was, which is `old` unless that is a link already, or nil.
+    private static func move(_ old: String, to new: String, below root: String) -> String? {
         // Modules outside the build folder belong to other builds as well.
-        guard old.hasPrefix(root + "/"), new.hasPrefix(root + "/") else { return false }
+        guard old.hasPrefix(root + "/"), new.hasPrefix(root + "/") else { return nil }
         // The old name may be a link that an earlier move left. The file is what gets the new name:
         // a compiler that builds the module again replaces the file, and every name has to follow.
         var file = old
@@ -911,15 +923,15 @@ extension ModuleRelocator {
             guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: file) else { break }
             file = target.hasPrefix("/") ? target : (file as NSString).deletingLastPathComponent + "/" + target
         }
-        guard file.hasPrefix(root + "/"), rename(file, new) == 0 else { return false }
+        guard file.hasPrefix(root + "/"), rename(file, new) == 0 else { return nil }
         let directory = (new as NSString).deletingLastPathComponent
         let isSibling = (file as NSString).deletingLastPathComponent == directory
         if symlink(isSibling ? (new as NSString).lastPathComponent : new, file) != 0 {
             // Without its old name the module would be missing wherever that name is still used.
             rename(new, file)
-            return false
+            return nil
         }
-        return true
+        return file
     }
 
     /// Replaces a file's contents and keeps its inode, permissions and times.

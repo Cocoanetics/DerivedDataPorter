@@ -39,7 +39,9 @@ struct IndexStoreTests {
             // A folder of that name elsewhere is no store, and is left alone.
             try makeFolder(new + "/.build/units/keep")
 
-            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping)
+            let listing = TreeListing(root: new + "/.build")
+            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping, listing: listing)
+            expectCurrent(listing, root: new + "/.build")
             #expect(outcome.renamedUnits == 1)
             #expect(outcome.linkedUnits == 0)
             // The one that names a moved path under a name that is not the one of its path.
@@ -99,7 +101,9 @@ struct IndexStoreTests {
             try FileManager.default.createSymbolicLink(atPath: new + renamed, withDestinationPath: "Tool-CCCC.pcm")
             try write(unit([new, new + renamed]), to: units + "/" + name(old + renamed))
 
-            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping)
+            let listing = TreeListing(root: new + "/.build")
+            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping, listing: listing)
+            expectCurrent(listing, root: new + "/.build")
             #expect(outcome.renamedUnits == 2)
             // The new name of each, and the name of what the link leads to.
             #expect(outcome.linkedUnits == 3)
@@ -145,7 +149,9 @@ struct IndexStoreTests {
             try make("/out/ExplicitPrecompiledModules/Foo-1.pcm")
             try make("/out/Tool.swiftmodule", "built from /work/AppA")
 
-            let outcome = IndexStoreRelocator.dropCaches(root: root, mapping: mapping)
+            let listing = TreeListing(root: root)
+            let outcome = IndexStoreRelocator.dropCaches(root: root, mapping: mapping, listing: listing)
+            expectCurrent(listing, root: root)
             #expect(outcome.removedDatabases == 1)
             #expect(outcome.removedCachedModules == 4)
             #expect(outcome.keptCachedModules == 1)
@@ -161,6 +167,27 @@ struct IndexStoreTests {
             #expect(!exists(root + "/nested/ModuleCache/7GHI"))
             #expect(exists(root + "/nested/ModuleCache"))
             #expect(!exists(root + "/index/db/v13"))
+        }
+    }
+
+    @Test("A database that cannot be removed stays in the listing")
+    func keepsUndeletableDatabaseListed() throws {
+        try withScratchFolder { folder in
+            let root = folder + "/build"
+            let mapping = try PathMapping(pairs: [.init(old: "/work/AppA", new: "/work/AppB")])
+            let locked = root + "/index/db/v13/p100"
+            try makeFolder(locked)
+            try write("keyed by /work/AppA", to: locked + "/data.mdb")
+            // Without write permission on its folder, the files in it cannot be removed.
+            chmod(locked, 0o555)
+            defer { chmod(locked, 0o755) }
+
+            let listing = TreeListing(root: root)
+            let outcome = IndexStoreRelocator.dropCaches(root: root, mapping: mapping, listing: listing)
+            #expect(outcome.removedDatabases == 0)
+            #expect(exists(locked + "/data.mdb"))
+            #expect(listing.files.contains(locked + "/data.mdb"))
+            expectCurrent(listing, root: root)
         }
     }
 }

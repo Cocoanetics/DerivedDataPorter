@@ -57,6 +57,20 @@ struct PathHashesTests {
         #expect(PathHashes().replacing(inName: "http-\(hash(source)).o") == "http-\(hash(source)).o")
     }
 
+    @Test("A file that patching renames is listed under its new name")
+    func listsRenamedFiles() throws {
+        try withScratchFolder { folder in
+            var mapping = try PathMapping(pairs: [.init(old: "/work/AppA", new: "/work/AppB")])
+            mapping.hashes = hashes()
+            try write("/work/AppA/Sources/net/http.c", to: folder + "/build/http-\(hash(source)).o")
+            try write("plain", to: folder + "/build/http-\(stranger).o")
+            let listing = TreeListing(root: folder)
+            Relocator.patchTree(at: folder, mapping: mapping, tally: Tally(), listing: listing)
+            #expect(exists(folder + "/build/http-\(hash(moved(source))).o"))
+            expectCurrent(listing, root: folder)
+        }
+    }
+
     @Test("Hashes are replaced in bytes, and turned back")
     func replacesInBytes() {
         let hashes = hashes()

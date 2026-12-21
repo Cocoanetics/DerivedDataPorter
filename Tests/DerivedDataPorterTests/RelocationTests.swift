@@ -383,6 +383,28 @@ struct RelocationTests {
         }
     }
 
+    @Test("Paths of one length but different depths are errors, not traps")
+    func refusesAnotherDepth() throws {
+        try withScratchFolder { root in
+            let old = root + "/aaa/main_0000000000", new = root + "/b/b/work_0000000000"
+            let oldCache = root + "/cache/main_0000000000", newCache = root + "/cache/work_0000000000"
+            for folder in [old, new, oldCache, newCache] { try makeFolder(folder) }
+            #expect(throws: PorterError.self) {
+                try Relocation(
+                    oldWorktree: old, newWorktree: new, oldBuildFolder: oldCache, newBuildFolder: newCache,
+                    clones: false)
+            }
+            // The same in a folder outside the worktree and the build folder.
+            let checkout = root + "/work/main_0000000000", copy = root + "/work/work_0000000000"
+            for folder in [checkout, copy] { try makeFolder(folder) }
+            #expect(throws: PorterError.self) {
+                try Relocation(
+                    oldWorktree: checkout, newWorktree: copy, oldBuildFolder: oldCache, newBuildFolder: newCache,
+                    otherFolders: [(old: old, new: new)], clones: false)
+            }
+        }
+    }
+
     @Test("A file that cannot be written is named among what is left")
     func reportsLeftovers() throws {
         try withScratchFolder { root in

@@ -157,8 +157,13 @@ public struct Relocation: Sendable {
         mapping.folderNumbers = renumbered.patterns
         mapping.resizedFolders = renumbered.resized
         if !headers.folders.isEmpty || headers.unexplained > 0 { finish("headers") }
+        try begin("listing")
+        // The one walk through the folder. Each step below that renames, adds or removes something
+        // notes it in the listing, so that the steps after it need not walk the folder again.
+        let listing = TreeListing(root: newDerivedData)
+        finish("listing")
         try begin("caches")
-        let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping)
+        let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping, listing: listing)
         finish("caches")
         try monitor.checkCancellation()
         // What was cloned just now has never run. A folder that was there already may have.
@@ -166,7 +171,7 @@ public struct Relocation: Sendable {
             .flatMap { try? JSONDecoder().decode(ScanIndex.self, from: $0) }
         let untouched = Relocator.patchTree(
             at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
-            index: clones ? index : nil, sourceRoot: oldDerivedData, monitor: monitor)
+            index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing, monitor: monitor)
         finish("files")
         try monitor.checkCancellation()
         if alignsSourceTimes {
@@ -202,18 +207,18 @@ public struct Relocation: Sendable {
             let mapping = mapping
             report.modules = ModuleRelocator.relocate(
                 buildData: buildData, root: newDerivedData, oldPath: { mapping.reversing(in: $0) },
-                isCancelled: isCancelled)
+                listing: listing, isCancelled: isCancelled)
             try monitor.checkCancellation()
             report.stepDurations += report.modules.durations.map { ("modules: " + $0.part, $0.duration) }
             stepStart = Date()
         }
         try begin("index")
         report.index = IndexStoreRelocator.relocate(
-            root: newDerivedData, mapping: mapping, outcome: dropped, isCancelled: isCancelled)
+            root: newDerivedData, mapping: mapping, outcome: dropped, listing: listing, isCancelled: isCancelled)
         finish("index")
         try begin("directories")
         report.restoredDirectoryTimes = Relocator.restoreDirectoryTimes(
-            from: oldDerivedData, to: newDerivedData, mapping: mapping)
+            from: oldDerivedData, to: newDerivedData, mapping: mapping, listing: listing)
         finish("directories")
         try monitor.checkCancellation()
         report.patchDuration = Date().timeIntervalSince(patchStart)
@@ -225,7 +230,7 @@ public struct Relocation: Sendable {
             at: newDerivedData,
             patterns: PathMapping.patterns(finding: moved) + mapping.relativePatterns,
             packed: PackedStrings.patterns(finding: moved), untouched: untouched, includesProfiles: false,
-            scanTally: tally, monitor: monitor)
+            scanTally: tally, listing: listing, monitor: monitor)
         finish("leftovers")
         try monitor.checkCancellation()
         report.tally = tally

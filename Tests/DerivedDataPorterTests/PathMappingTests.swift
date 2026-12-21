@@ -28,6 +28,16 @@ struct PathMappingTests {
         }
     }
 
+    @Test("Paths of one length but different depths are refused, as JSON spells them in other lengths")
+    func refusesAnotherDepth() {
+        #expect(throws: PorterError.self) {
+            _ = try PathMapping(pairs: [.init(old: "/r/aaa/main_0000000000", new: "/r/b/b/work_0000000000")])
+        }
+        #expect(throws: PorterError.self) {
+            _ = try PathMapping(pairs: [], ancestors: [.init(old: "/pool/abc", new: "/pool/a/b")])
+        }
+    }
+
     @Test("Each path is looked for as it is and as JSON writes it, the longest first")
     func patterns() throws {
         let mapping = try PathMapping(pairs: [
@@ -132,6 +142,7 @@ struct PathMappingTests {
         #expect(pairs("/pool/AppA", "/pool/AppB").isEmpty)
         #expect(pairs("/pool/a/App", "/pool/a/App").isEmpty)
         #expect(pairs("/pool/long/App", "/pool/b/App").isEmpty)
+        #expect(pairs("/pool/abc/App", "/pool/a/b/App").isEmpty)
     }
 
     @Test("Under different folders, what stands beside the checkout is expected beside the copy")

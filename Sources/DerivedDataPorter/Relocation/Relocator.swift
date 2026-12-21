@@ -36,14 +36,15 @@ enum Relocator {
     ///
     /// `renewingSignedCode` is for a folder that is not a fresh clone: its programs and libraries
     /// may have been run, and then they are replaced by patched clones instead of written to.
+    /// Files it renames are noted in `listing`, which lists `root` otherwise.
     ///
     /// Once `monitor` is cancelled, the files not yet begun are left as they are.
     @discardableResult
     static func patchTree(
         at root: String, mapping: PathMapping, tally: Tally, renewingSignedCode: Bool = false,
-        index: ScanIndex? = nil, sourceRoot: String? = nil, monitor: Monitor = .none
+        index: ScanIndex? = nil, sourceRoot: String? = nil, listing: TreeListing? = nil, monitor: Monitor = .none
     ) -> [String: FileStamp] {
-        let listing = TreeListing(root: root)
+        let listing = listing ?? TreeListing(root: root)
         let files = listing.files
         let hashes = mapping.hashes
         let patterns = mapping.bytePatterns
@@ -51,8 +52,9 @@ enum Relocator {
         let packed = PackedStrings.patterns(for: mapping.pairs.filter { $0.old != $0.new })
         let stamps = Slots<FileStamp>(count: files.count)
         let counter = Monitor.Counter("files", total: files.count, monitor: monitor)
+        let renames = Slots<String>(count: files.count)
         ScanPool.perform(iterations: files.count) { index in
-            guard !monitor.isCancelled() else { return }
+            guard counter.begin() else { return }
             defer { counter.advance() }
             do {
                 var file = files[index]
@@ -62,6 +64,7 @@ enum Relocator {
                     let renamed = (file as NSString).deletingLastPathComponent + "/" + newName
                     if rename(file, renamed) == 0 {
                         file = renamed
+                        renames.set(index, renamed)
                         tally.add("renamedFiles")
                     }
                 }
@@ -113,6 +116,11 @@ enum Relocator {
             if isPatched { tally.add("patchedSymlinks") }
         }
         tally.add("scannedFiles", files.count)
+        var renamed: [String: String] = [:]
+        for (file, name) in zip(files, renames.all) {
+            if let name { renamed[file] = name }
+        }
+        if !renamed.isEmpty { listing.update(renamedFiles: renamed) }
         var untouched: [String: FileStamp] = [:]
         untouched.reserveCapacity(files.count)
         for (file, stamp) in zip(files, stamps.all) {
@@ -144,18 +152,19 @@ enum Relocator {
     ///
     /// A file from `untouched` is not read if it still is as `patchTree` saw it: the patterns that
     /// were not found in it then include the ones looked for here. A profile, which `patchTree`
-    /// leaves as it is, is listed only if `includesProfiles` is set. Once `monitor` is cancelled,
-    /// the files not yet begun are not read.
+    /// leaves as it is, is listed only if `includesProfiles` is set. `listing` lists `root` as it
+    /// is now; without it the tree is walked. Once `monitor` is cancelled, the files not yet begun
+    /// are not read.
     static func leftovers(
         at root: String, patterns: [BytePattern], packed: [PackedStrings.Pattern] = [],
         untouched: [String: FileStamp] = [:], includesProfiles: Bool = true, scanTally: Tally? = nil,
-        monitor: Monitor = .none
+        listing: TreeListing? = nil, monitor: Monitor = .none
     ) -> [String] {
-        let files = TreeListing(root: root).files
+        let files = (listing ?? TreeListing(root: root)).files
         let tally = Tally()
         let counter = Monitor.Counter("leftovers", total: files.count, monitor: monitor)
         ScanPool.perform(iterations: files.count) { index in
-            guard !monitor.isCancelled() else { return }
+            guard counter.begin() else { return }
             defer { counter.advance() }
             let file = files[index]
             if let stamp = untouched[file], stamp == FileStamp(path: file) { return }
@@ -174,9 +183,13 @@ enum Relocator {
     /// `clonefile` stamps every cloned directory with the current time, and the build database
     /// records the modification time of directories that are task outputs (bundles, `.storyboardc`,
     /// frameworks). Gives each directory the time it has in the original; returns how many changed.
-    static func restoreDirectoryTimes(from oldRoot: String, to newRoot: String, mapping: PathMapping) -> Int {
+    /// `listing` lists `newRoot` as it is now; without it the tree is walked.
+    static func restoreDirectoryTimes(
+        from oldRoot: String, to newRoot: String, mapping: PathMapping, listing: TreeListing? = nil
+    ) -> Int {
         var restored = 0
-        for directory in TreeListing(root: newRoot).directories.sorted(by: { $0.count > $1.count }) {
+        let directories = (listing ?? TreeListing(root: newRoot)).directories
+        for directory in directories.sorted(by: { $0.count > $1.count }) {
             // A directory may itself have been renamed, so its old path is derived, not assumed.
             let oldPath = mapping.reversing(in: directory)
             var oldInfo = stat(), newInfo = stat()
@@ -204,7 +217,7 @@ enum Relocator {
         let files = listing.files
         let counter = Monitor.Counter("source times", total: files.count, monitor: monitor)
         ScanPool.perform(iterations: files.count) { index in
-            guard !monitor.isCancelled() else { return }
+            guard counter.begin() else { return }
             defer { counter.advance() }
             let newPath = files[index]
             // A worktree's `.git` is a file pointing at its own metadata.

@@ -95,6 +95,9 @@ enum SignatureRelocator {
         if stored == LLVMHash.combine(0, Array(old.name.utf8)) { return LLVMHash.combine(0, Array(new.name.utf8)) }
 
         // Spawned processes: Swift Build's MD5 over arguments, environment and dependency info.
+        // The manifest's own `signature` is not compared: a relocation signs the database for the
+        // new paths but leaves the manifest's MD5 of the old ones, so a folder that was relocated
+        // before has a database that the manifest no longer describes.
         if old.signature != nil {
             // The compiler specifications sign a command line without the arguments that cannot change the output.
             for filter in argumentFilters {
@@ -108,7 +111,7 @@ enum SignatureRelocator {
                             canSafelyInterrupt: command.canSafelyInterrupt, additional: extra)
                     }
                     let oldDigest = digest(old, mapping.reversing(value: additional))
-                    if Array((old.signature ?? "").utf8) == oldDigest, stored == LLVMHash.combine(oldBase, oldDigest) {
+                    if stored == LLVMHash.combine(oldBase, oldDigest) {
                         return LLVMHash.combine(newBase, digest(new, additional))
                     }
                 }
@@ -159,21 +162,22 @@ enum SignatureRelocator {
         let hashRange = (hashNode.range.lowerBound - offset)..<(hashNode.range.upperBound - offset)
         let attachmentMarker = Array(".xcbuilddata/attachments/".utf8)
 
+        // Both hashes are computed rather than the old one taken from the store: the stored hash is
+        // that of the paths the folder was built at, but after an earlier relocation the database is
+        // signed for the paths of that relocation. The caller compares the result with the database.
+
         // Default: MD5 of the serialization while the hash field is still empty.
         func withoutHash(_ payload: [UInt8]) -> [UInt8] {
             Array(payload[..<hashRange.lowerBound]) + [0xc0] + Array(payload[hashRange.upperBound...])
         }
-        if md5Hex(withoutHash(oldPayload)) == storedHash {
+        let fields = action.elements
+        guard fields.count > 1, let attachment = fields[1].bytes, attachment.contains(attachmentMarker) else {
             // An attachment path contains the build description's ID, which only Swift Build can compute.
             guard !newPayload.contains(attachmentMarker) else { return nil }
-            return (storedHash, md5Hex(withoutHash(newPayload)))
+            return (md5Hex(withoutHash(oldPayload)), md5Hex(withoutHash(newPayload)))
         }
 
         // write-file: the input attachment counts by its name only, which is the MD5 of its contents.
-        let fields = action.elements
-        guard fields.count > 1, let attachment = fields[1].bytes, attachment.contains(attachmentMarker) else {
-            return nil
-        }
         let fieldRange = (fields[1].range.lowerBound - offset)..<(fields[1].range.upperBound - offset)
         func withName(_ payload: [UInt8], _ name: [UInt8]) -> [UInt8] {
             let replaced =
@@ -184,11 +188,14 @@ enum SignatureRelocator {
                 + Array(replaced[(hashRange.upperBound + shift)...])
         }
         let attachmentPath = String(decoding: attachment, as: UTF8.self)
-        let oldName = Array((attachmentPath as NSString).lastPathComponent.utf8)
-        guard oldName.count == 32, md5Hex(withName(oldPayload, oldName)) == storedHash,
-            let contents = FileManager.default.contents(atPath: attachmentPath).map({ [UInt8]($0) }),
-            md5Hex(mapping.reversing(contents)) == oldName
+        // An earlier relocation patched the attachment but kept its name, so the name in the path
+        // need not be the MD5 of the contents; the contents count.
+        guard (attachmentPath as NSString).lastPathComponent.utf8.count == 32,
+            let contents = FileManager.default.contents(atPath: attachmentPath).map({ [UInt8]($0) })
         else { return nil }
-        return (storedHash, md5Hex(withName(newPayload, md5Hex(contents))))
+        return (
+            md5Hex(withName(oldPayload, md5Hex(mapping.reversing(contents)))),
+            md5Hex(withName(newPayload, md5Hex(contents)))
+        )
     }
 }

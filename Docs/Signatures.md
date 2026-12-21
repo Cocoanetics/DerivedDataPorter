@@ -53,6 +53,13 @@ itself: the MD5 of the action's payload with the hash field set to nil. Auxiliar
 refer to their content by `attachments/<md5 of content>`, and that name replaces the path in the
 hashed payload, so a patched attachment gets a new name and a new hash.
 
+A relocation writes the new signatures into `build.db` only. The manifest keeps the MD5 of each
+shell task for the old paths, the task store keeps each action's hash, and a patched attachment
+keeps its name, until Swift Build plans the build again. So `ddporter` computes the old values
+from the arguments and actions as they read now, not from those stored values, and accepts them
+when they reproduce the signature in the database. A folder that was relocated before and not
+built since is then relocated as completely as one built in place.
+
 ## The task store
 
 `task-store.msgpack` is a MessagePack array of tasks, each an array of 25 fields. The ones that
