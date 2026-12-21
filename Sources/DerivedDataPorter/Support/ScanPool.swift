@@ -17,15 +17,17 @@ enum ScanPool {
         case foreground
         case background
 
-        /// The QoS helpers run at. A relocation is the critical path of whoever waits for the
-        /// build folder, so its helpers run at user-initiated QoS: at utility QoS macOS keeps them
-        /// mostly on the efficiency cores, which made a relocation of an 11 GB SwiftPM build take
-        /// three times as long on a Mac Studio (files 53 s instead of 12 s). Background work,
-        /// such as preparing a scan index, stays at utility QoS.
-        var helperQoS: DispatchQoS.QoSClass {
+        /// The QoS helpers run at: the caller's own, so the caller decides how hard a relocation
+        /// may push. Helpers that always asked for utility QoS were kept mostly on the efficiency
+        /// cores: relocating an 11 GB SwiftPM build on a Mac Studio took about three times as long
+        /// as at user-initiated QoS (files 53 s instead of 12 s), whatever the caller wanted.
+        /// A process that runs relocations alongside compilers can run them at background QoS.
+        /// Background jobs (index preparation) never run above utility.
+        func helperQoS(caller: qos_class_t = qos_class_self()) -> DispatchQoS.QoSClass {
+            let own = DispatchQoS.QoSClass(rawValue: caller) ?? .default
             switch self {
-            case .foreground: .userInitiated
-            case .background: .utility
+            case .foreground: return own == .unspecified ? .default : own
+            case .background: return [.background, .utility].contains(own) ? own : .utility
             }
         }
     }
@@ -46,8 +48,9 @@ enum ScanPool {
         if priority == .foreground { workers.beginForeground() }
         defer { if priority == .foreground { workers.endForeground() } }
         let job = Job(iterations: iterations, chunks: chunks, priority: priority, body: body)
+        let helperQoS = priority.helperQoS()
         for _ in 0..<min(workerCount, chunks) - 1 {
-            DispatchQueue.global(qos: priority.helperQoS).async { job.help(workers) }
+            DispatchQueue.global(qos: helperQoS).async { job.help(workers) }
         }
         while workers.acquire(for: priority, waiting: true) {
             defer { workers.release(for: priority) }
