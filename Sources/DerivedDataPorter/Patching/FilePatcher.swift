@@ -12,18 +12,65 @@ enum FilePatcher {
         } ?? []
     }
 
-    private static func matches(
+    /// Where the patterns and the hashes occur in `bytes`, sorted by offset, found in one pass.
+    static func matches(
         of patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer
     ) -> [(offset: Int, pattern: BytePattern)] {
         guard let base = bytes.baseAddress else { return [] }
         let size = bytes.count
-        // Groups come longest pattern first; a shorter one must not touch a longer match. `found`
-        // stays sorted by offset, so each group's hits are merged into it in one pass.
+        let groups = groups(of: patterns).filter { $0.needle.count <= size }
+        guard let scan = AnchorScan(needles: groups.map(\.needle), hashes: !hashes.isEmpty) else {
+            return matchesOneByOne(of: patterns, hashes: hashes, in: bytes)
+        }
+        // Every group and the hashes are searched for in the same pass. Each keeps its own place,
+        // so each finds what a search for it alone would: after a match, it goes on behind it.
+        var hits = [[Match]](repeating: [], count: groups.count)
+        var resume = [Int](repeating: 0, count: groups.count)
+        var hashed: [Match] = []
+        var hashResume = 0
+        scan.forEachCandidate(in: bytes) { offset in
+            let first = bytes[offset]
+            let second = bytes[offset + 1]
+            for (index, group) in groups.enumerated()
+            where offset >= resume[index] && group.needle[0] == first && group.needle[1] == second
+                && offset + group.needle.count <= size
+                && memcmp(base + offset, group.needle, group.needle.count) == 0
+            {
+                let match = group.patterns.first { pattern in
+                    offset + pattern.old.count <= size
+                        && memcmp(base + offset, pattern.old, pattern.old.count) == 0
+                        && pattern.accepts(bytes, at: offset)
+                }
+                if let match {
+                    hits[index].append((offset, match))
+                    resume[index] = offset + match.old.count
+                }
+            }
+            if offset >= hashResume, let pattern = hashes.pattern(at: offset, in: bytes) {
+                hashed.append((offset, pattern))
+                hashResume = offset + pattern.old.count
+            }
+            return true
+        }
+        // Groups come longest pattern first; a shorter one must not touch a longer match.
+        var found: [Match] = []
+        for groupHits in hits {
+            found = merged(found, unclaimed(groupHits, by: found))
+        }
+        return merged(found, hashed)
+    }
+
+    /// The same search one pattern group at a time, each with its own pass over the bytes. For
+    /// patterns too short to have a pair of first bytes, and to compare the single pass against.
+    static func matchesOneByOne(
+        of patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer
+    ) -> [(offset: Int, pattern: BytePattern)] {
+        guard let base = bytes.baseAddress else { return [] }
+        let size = bytes.count
         var found: [Match] = []
         for group in groups(of: patterns) where group.needle.count <= size {
             var hits: [Match] = []
             var position = 0
-            var claimed = 0
             while position <= size - group.needle.count,
                 let hit = memmem(base + position, size - position, group.needle, group.needle.count)
             {
@@ -38,20 +85,37 @@ enum FilePatcher {
                     continue
                 }
                 position = offset + match.old.count
-                while claimed < found.count, found[claimed].offset + found[claimed].pattern.old.count <= offset {
-                    claimed += 1
-                }
-                if claimed == found.count || found[claimed].offset >= position { hits.append((offset, match)) }
+                hits.append((offset, match))
             }
-            if found.isEmpty {
-                found = hits
-            } else if !hits.isEmpty {
-                found = merged(found, hits)
-            }
+            found = merged(found, unclaimed(hits, by: found))
         }
-        let hashed = hashes.matches(in: bytes)
-        if !hashed.isEmpty { found = found.isEmpty ? hashed : merged(found, hashed) }
-        return found
+        return merged(found, hashes.matches(in: bytes))
+    }
+
+    /// Whether `bytes` may hold one of the strings or one of the hashes, in one pass.
+    static func mayContain(_ needles: [[UInt8]], hashes: PathHashes, in bytes: UnsafeRawBufferPointer) -> Bool {
+        guard let base = bytes.baseAddress else { return false }
+        guard let scan = AnchorScan(needles: needles, hashes: !hashes.isEmpty) else {
+            return needles.contains { memmem(base, bytes.count, $0, $0.count) != nil }
+                || !hashes.matches(in: bytes).isEmpty
+        }
+        return scan.contains(in: bytes) { offset in
+            needles.contains { needle in
+                offset + needle.count <= bytes.count && memcmp(base + offset, needle, needle.count) == 0
+            } || hashes.pattern(at: offset, in: bytes) != nil
+        }
+    }
+
+    /// The hits, sorted by offset, that overlap none of the matches already `found`.
+    private static func unclaimed(_ hits: [Match], by found: [Match]) -> [Match] {
+        guard !found.isEmpty else { return hits }
+        var claimed = 0
+        return hits.filter { hit in
+            while claimed < found.count, found[claimed].offset + found[claimed].pattern.old.count <= hit.offset {
+                claimed += 1
+            }
+            return claimed == found.count || found[claimed].offset >= hit.offset + hit.pattern.old.count
+        }
     }
 
     /// Patterns that begin alike, searched together: the file is scanned once for what they have
@@ -88,6 +152,8 @@ enum FilePatcher {
     private typealias Match = (offset: Int, pattern: BytePattern)
 
     private static func merged(_ left: [Match], _ right: [Match]) -> [Match] {
+        guard !left.isEmpty else { return right }
+        guard !right.isEmpty else { return left }
         var result: [Match] = []
         result.reserveCapacity(left.count + right.count)
         var leftIndex = 0, rightIndex = 0

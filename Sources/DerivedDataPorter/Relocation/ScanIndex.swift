@@ -31,10 +31,8 @@ struct ScanIndex: Codable, Sendable {
             let before = FileStamp(path: file)
             let absent = try? withMappedFile(at: file) { bytes in
                 // Compressed coverage paths need patching even without a plain byte match.
-                guard !MachOFile.mayHoldImages(bytes), let base = bytes.baseAddress else { return false }
-                return !prefixes.contains { prefix in
-                    memmem(base, bytes.count, prefix, prefix.count) != nil
-                } && hashes.matches(in: bytes).isEmpty
+                guard !MachOFile.mayHoldImages(bytes) else { return false }
+                return !FilePatcher.mayContain(prefixes, hashes: hashes, in: bytes)
             }
             if absent == true, let before, before == FileStamp(path: file) { stamps.set(index, before) }
         }
