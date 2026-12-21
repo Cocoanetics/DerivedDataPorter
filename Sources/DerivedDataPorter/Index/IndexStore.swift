@@ -20,10 +20,11 @@ enum IndexStoreRelocator {
     }
 
     /// Removes the caches that cannot be patched and are rebuilt on demand. Run this before the
-    /// files are patched, so that no time is spent on what is thrown away.
-    static func dropCaches(root: String, mapping: PathMapping) -> Outcome {
+    /// files are patched, so that no time is spent on what is thrown away. What is removed is
+    /// taken out of `listing`, which lists `root` otherwise.
+    static func dropCaches(root: String, mapping: PathMapping, listing: TreeListing? = nil) -> Outcome {
         var outcome = Outcome()
-        let listing = TreeListing(root: root)
+        let listing = listing ?? TreeListing(root: root)
         // IndexStoreDB keys its LMDB tables by hashes of paths. It is a cache over the store and is
         // rebuilt from the unit files on first open, so the patched copy is dropped.
         var removed: Set<String> = []
@@ -37,6 +38,7 @@ enum IndexStoreRelocator {
             guard directory.count > root.count, removed.insert(directory).inserted else { continue }
             if (try? FileManager.default.removeItem(atPath: directory)) != nil { outcome.removedDatabases += 1 }
         }
+        listing.update(removedTrees: removed.sorted())
 
         // An implicit module cache holds what compilers built on demand, and they build it again.
         // A precompiled Clang module in it names the cache and the working directory it was built
@@ -58,6 +60,7 @@ enum IndexStoreRelocator {
             if found?.isEmpty == true { unaffected.set(index, true) }
         }
         var emptied: Set<String> = []
+        var gone: Set<String> = []
         for (file, isUnaffected) in zip(cached, unaffected.all) {
             if isUnaffected == true {
                 outcome.keptCachedModules += 1
@@ -66,6 +69,7 @@ enum IndexStoreRelocator {
             guard (try? FileManager.default.removeItem(atPath: file)) != nil else { continue }
             // Clang notes beside a module when it last checked it.
             try? FileManager.default.removeItem(atPath: file + ".timestamp")
+            gone.formUnion([file, file + ".timestamp"])
             outcome.removedCachedModules += 1
             let folder = (file as NSString).deletingLastPathComponent
             if !caches.contains(Substring((folder as NSString).lastPathComponent)) { emptied.insert(folder) }
@@ -73,15 +77,23 @@ enum IndexStoreRelocator {
         // A cache keeps its modules in folders named after a hash of the compiler's options. Where
         // those hold a moved path, no compiler looks into the folder again; elsewhere the compiler
         // makes it anew. An emptied one is removed either way.
-        for folder in emptied { rmdir(folder) }
+        for folder in emptied where rmdir(folder) == 0 { gone.insert(folder) }
+        listing.update(removed: gone)
         return outcome
     }
 
     /// Gives the unit files the names of their new paths. `root` is an already patched tree in
-    /// which precompiled modules have their new names, `outcome` what `dropCaches` reported.
-    static func relocate(root: String, mapping: PathMapping, outcome: Outcome = Outcome()) -> Outcome {
+    /// which precompiled modules have their new names, `outcome` what `dropCaches` reported. The
+    /// units it renames or links are noted in `listing`, which lists `root` otherwise.
+    static func relocate(
+        root: String, mapping: PathMapping, outcome: Outcome = Outcome(), listing: TreeListing? = nil
+    ) -> Outcome {
         var outcome = outcome
-        let listing = TreeListing(root: root)
+        let listing = listing ?? TreeListing(root: root)
+        // Each renamed unit under the name it was listed with, and that name by the unit's new one.
+        var moved: [String: String] = [:]
+        var listed: [String: String] = [:]
+        var linked: [String] = []
 
         // A unit is named after a hash of its output path. Xcode passes a path relative to the build
         // directory, so its units keep their names; sourcekit-lsp passes an absolute one.
@@ -107,15 +119,24 @@ enum IndexStoreRelocator {
                         let isModule = !base.hasSuffix(".o")
                         guard (isModule ? link(path, newPath) : rename(path, newPath)) == 0 else { break }
                         outcome.renamedUnits += 1
-                        if isModule { outcome.linkedUnits += 1 }
+                        if isModule {
+                            outcome.linkedUnits += 1
+                            linked.append(newPath)
+                        } else {
+                            let origin = listed.removeValue(forKey: path) ?? path
+                            moved[origin] = newPath
+                            listed[newPath] = origin
+                        }
                     }
                     // The module step leaves the old name of a precompiled module as a link to the
                     // new one. A compiler asks for the unit of the path it was given, the new one.
                     if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) {
                         let folder = (candidate as NSString).deletingLastPathComponent
                         let renamed = target.hasPrefix("/") ? target : folder + "/" + target
-                        if link(newPath, directory + "/" + unitName(forOutputPath: renamed)) == 0 {
+                        let linkPath = directory + "/" + unitName(forOutputPath: renamed)
+                        if link(newPath, linkPath) == 0 {
                             outcome.linkedUnits += 1
+                            linked.append(linkPath)
                         }
                     }
                     break
@@ -125,7 +146,7 @@ enum IndexStoreRelocator {
                 }
             }
         }
-
+        listing.update(renamedFiles: moved, addedFiles: linked)
         return outcome
     }
 

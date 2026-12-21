@@ -39,7 +39,9 @@ struct IndexStoreTests {
             // A folder of that name elsewhere is no store, and is left alone.
             try makeFolder(new + "/.build/units/keep")
 
-            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping)
+            let listing = TreeListing(root: new + "/.build")
+            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping, listing: listing)
+            expectCurrent(listing, root: new + "/.build")
             #expect(outcome.renamedUnits == 1)
             #expect(outcome.linkedUnits == 0)
             // The one that names a moved path under a name that is not the one of its path.
@@ -80,7 +82,9 @@ struct IndexStoreTests {
             try FileManager.default.createSymbolicLink(atPath: new + renamed, withDestinationPath: "Tool-CCCC.pcm")
             try write(unit([new, new + renamed]), to: units + "/" + name(old + renamed))
 
-            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping)
+            let listing = TreeListing(root: new + "/.build")
+            let outcome = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping, listing: listing)
+            expectCurrent(listing, root: new + "/.build")
             #expect(outcome.renamedUnits == 2)
             // The new name of each, and the name of what the link leads to.
             #expect(outcome.linkedUnits == 3)
@@ -126,7 +130,9 @@ struct IndexStoreTests {
             try make("/out/ExplicitPrecompiledModules/Foo-1.pcm")
             try make("/out/Tool.swiftmodule", "built from /work/AppA")
 
-            let outcome = IndexStoreRelocator.dropCaches(root: root, mapping: mapping)
+            let listing = TreeListing(root: root)
+            let outcome = IndexStoreRelocator.dropCaches(root: root, mapping: mapping, listing: listing)
+            expectCurrent(listing, root: root)
             #expect(outcome.removedDatabases == 1)
             #expect(outcome.removedCachedModules == 4)
             #expect(outcome.keptCachedModules == 1)

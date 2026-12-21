@@ -276,4 +276,39 @@ struct FilePatcherTests {
             #expect(TreeListing(root: folder + "/missing").files.isEmpty)
         }
     }
+
+    @Test("A listing takes note of what was renamed, added and removed")
+    func updatesListings() throws {
+        try withScratchFolder { folder in
+            try write("1", to: folder + "/a/one.txt")
+            try write("2", to: folder + "/a/two.txt")
+            try write("3", to: folder + "/cache/v1/data.mdb")
+            try write("4", to: folder + "/cache/v10/keep.mdb")
+            try write("5", to: folder + "/gone/five.txt")
+            try FileManager.default.createSymbolicLink(atPath: folder + "/a/link", withDestinationPath: "two.txt")
+            let listing = TreeListing(root: folder)
+
+            #expect(rename(folder + "/a/one.txt", folder + "/a/uno.txt") == 0)
+            // A file that takes the place of another, and a file whose old name is a link now.
+            #expect(rename(folder + "/a/uno.txt", folder + "/a/two.txt") == 0)
+            #expect(rename(folder + "/cache/v10/keep.mdb", folder + "/a/kept.mdb") == 0)
+            try FileManager.default.createSymbolicLink(atPath: folder + "/cache/v10/keep.mdb", withDestinationPath: "x")
+            #expect(link(folder + "/a/two.txt", folder + "/a/dos.txt") == 0)
+            try FileManager.default.removeItem(atPath: folder + "/cache/v1")
+            try FileManager.default.removeItem(atPath: folder + "/gone/five.txt")
+            #expect(rmdir(folder + "/gone") == 0)
+            try FileManager.default.removeItem(atPath: folder + "/a/link")
+            try write("6", to: folder + "/a/link")
+
+            listing.update(
+                renamedFiles: [
+                    folder + "/a/one.txt": folder + "/a/two.txt",
+                    folder + "/cache/v10/keep.mdb": folder + "/a/kept.mdb",
+                ],
+                removed: [folder + "/gone/five.txt", folder + "/gone"], removedTrees: [folder + "/cache/v1"],
+                addedFiles: [folder + "/a/dos.txt", folder + "/a/link"],
+                addedSymlinks: [folder + "/cache/v10/keep.mdb"])
+            expectCurrent(listing, root: folder)
+        }
+    }
 }
