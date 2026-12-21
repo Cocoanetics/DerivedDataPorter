@@ -18,6 +18,7 @@
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
 # patched and indexed files, and the compiled files of the following build.
 set -euo pipefail
+zmodload zsh/datetime
 
 porters=()
 runs=1
@@ -54,13 +55,12 @@ equal_path() {
         echo "cannot place $original below $work at equal length and depth; use a shorter --work" >&2
         exit 2
     fi
-    local path=$work i
+    local result=$work i
     for (( i = 1; i <= between; i++ )); do
         local size=$(( room / between + (i <= room % between ? 1 : 0) ))
-        path+=/${(l:$size::x:)}
-        path=${path%x}$letter
+        result+=/$(printf "%$(( size - 1 ))s" "" | tr " " x)$letter
     done
-    echo "$path/$name"
+    echo "$result/$name"
 }
 
 # A worktree's .git file, and a submodule's, names metadata outside the checkout: a relocation
