@@ -70,12 +70,14 @@ enum ScanPool {
         }
 
         /// Takes a place; waits for one only if `waiting`, which is never while holding one.
-        /// A background job gets none while a foreground job is open.
-        func acquire(for priority: Priority, waiting: Bool) -> Bool {
+        /// A background job gets none while a foreground job is open. Its helpers wait for that
+        /// to end, holding nothing, so that they rejoin; they leave once `wanted` is false.
+        func acquire(for priority: Priority, waiting: Bool, while wanted: () -> Bool = { true }) -> Bool {
             condition.lock()
             defer { condition.unlock() }
             while busy >= limit || (priority == .background && foreground > 0) {
-                guard waiting else { return false }
+                let yielding = priority == .background && foreground > 0
+                guard waiting || yielding, wanted() else { return false }
                 condition.wait()
             }
             busy += 1
@@ -122,7 +124,14 @@ enum ScanPool {
             return true
         }
 
+        private var hasChunksLeft: Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            return next < chunks
+        }
+
         /// A helper joins only while the job is open and a place is free, and leaves when either ends.
+        /// A background helper also stays through foreground work, as long as chunks are left.
         func help(_ workers: Workers) {
             condition.lock()
             guard !isClosed else {
@@ -131,7 +140,8 @@ enum ScanPool {
             }
             helping += 1
             condition.unlock()
-            while workers.acquire(for: priority, waiting: false) {
+            // The last chunk is taken by a worker whose release wakes a helper waiting here.
+            while workers.acquire(for: priority, waiting: false, while: { hasChunksLeft }) {
                 defer { workers.release() }
                 guard runNextChunk() else { break }
             }

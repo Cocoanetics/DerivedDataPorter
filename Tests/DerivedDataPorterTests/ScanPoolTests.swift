@@ -73,6 +73,48 @@ struct ScanPoolTests {
         #expect(activity.completed == 1024)
     }
 
+    @Test(
+        "Background helpers rejoin once foreground work is over",
+        .enabled(if: ScanPool.workerCount > 1))
+    func backgroundRejoins() {
+        let activity = Activity()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let foreground = DispatchGroup()
+        DispatchQueue.global().async(group: foreground) {
+            ScanPool.perform(iterations: 1) { _ in
+                started.signal()
+                release.wait()
+            }
+        }
+        started.wait()
+        let background = DispatchGroup()
+        DispatchQueue.global().async(group: background) {
+            ScanPool.perform(iterations: 2048, priority: .background) { _ in
+                // The first files hold on until a second worker is busy too; a serial scan never has one.
+                activity.lock.withLock {
+                    activity.active += 1
+                    activity.peak = max(activity.peak, activity.active)
+                }
+                let deadline = Date().addingTimeInterval(1)
+                while activity.lock.withLock({ activity.peak < 2 && activity.completed == 0 }), Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
+                activity.lock.withLock {
+                    activity.active -= 1
+                    activity.completed += 1
+                }
+            }
+        }
+        // Give the helpers time to find the foreground job open.
+        Thread.sleep(forTimeInterval: 0.2)
+        release.signal()
+        foreground.wait()
+        background.wait()
+        #expect(activity.completed == 2048)
+        #expect(activity.peak >= 2)
+    }
+
     @Test("Foreground and background jobs together share the limit and complete")
     func mixedPriorities() {
         let activity = Activity()
