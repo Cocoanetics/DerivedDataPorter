@@ -15,6 +15,7 @@
 # 3. With --build, `swift build` runs in each destination afterwards and its compiled files are
 #    counted: a relocation that keeps the build incremental compiles few or none.
 #
+# Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
 # patched and indexed files, and the compiled files of the following build.
 set -euo pipefail
@@ -96,8 +97,10 @@ ${porters[1]} relocate --from-worktree "$worktree" --to-worktree "${seed[1]}" \
 grep -E '^(total|leftovers)' "$work/seed.log"
 
 results=()
-for porter in $porters; do
-    label=${porter:t}
+for (( number = 1; number <= ${#porters}; number++ )); do
+    porter=${porters[number]}
+    # Builds are usually all named ddporter: the position keeps their indexes and logs apart.
+    label=$number-${porter:t}
     for (( run = 1; run <= runs; run++ )); do
         for mode in none index; do
             dest=($(place d))
@@ -132,6 +135,8 @@ for porter in $porters; do
     done
 done
 
+echo
+for (( number = 1; number <= ${#porters}; number++ )); do echo "$number-${porters[number]:t}: ${porters[number]}"; done
 echo
 echo "| ddporter | index | run | wall s | peak RSS GB | leftovers | compiled after | scan |"
 echo "|---|---|---|---:|---:|---:|---:|---|"
