@@ -27,7 +27,10 @@ enum IndexStoreRelocator {
         let listing = listing ?? TreeListing(root: root)
         // IndexStoreDB keys its LMDB tables by hashes of paths. It is a cache over the store and is
         // rebuilt from the unit files on first open, so the patched copy is dropped.
-        var removed: Set<String> = []
+        var seen: Set<String> = []
+        // Only trees that are gone leave the listing: what survives a failed removal is still
+        // patched and checked for leftovers.
+        var removed: [String] = []
         for file in listing.files where file.hasSuffix("/data.mdb") {
             var directory = (file as NSString).deletingLastPathComponent
             while directory.count > root.count,
@@ -35,8 +38,10 @@ enum IndexStoreRelocator {
             {
                 directory = (directory as NSString).deletingLastPathComponent
             }
-            guard directory.count > root.count, removed.insert(directory).inserted else { continue }
-            if (try? FileManager.default.removeItem(atPath: directory)) != nil { outcome.removedDatabases += 1 }
+            guard directory.count > root.count, seen.insert(directory).inserted else { continue }
+            guard (try? FileManager.default.removeItem(atPath: directory)) != nil else { continue }
+            outcome.removedDatabases += 1
+            removed.append(directory)
         }
         listing.update(removedTrees: removed.sorted())
 

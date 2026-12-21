@@ -150,6 +150,27 @@ struct IndexStoreTests {
             #expect(!exists(root + "/index/db/v13"))
         }
     }
+
+    @Test("A database that cannot be removed stays in the listing")
+    func keepsUndeletableDatabaseListed() throws {
+        try withScratchFolder { folder in
+            let root = folder + "/build"
+            let mapping = try PathMapping(pairs: [.init(old: "/work/AppA", new: "/work/AppB")])
+            let locked = root + "/index/db/v13/p100"
+            try makeFolder(locked)
+            try write("keyed by /work/AppA", to: locked + "/data.mdb")
+            // Without write permission on its folder, the files in it cannot be removed.
+            chmod(locked, 0o555)
+            defer { chmod(locked, 0o755) }
+
+            let listing = TreeListing(root: root)
+            let outcome = IndexStoreRelocator.dropCaches(root: root, mapping: mapping, listing: listing)
+            #expect(outcome.removedDatabases == 0)
+            #expect(exists(locked + "/data.mdb"))
+            #expect(listing.files.contains(locked + "/data.mdb"))
+            expectCurrent(listing, root: root)
+        }
+    }
 }
 
 @Suite("Records of compiled plugins")
