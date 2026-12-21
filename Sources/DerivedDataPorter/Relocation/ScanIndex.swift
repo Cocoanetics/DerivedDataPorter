@@ -1,46 +1,230 @@
 import Foundation
 
-/// Negative results only: a hit is always inspected again, including its context. Stamps refer
-/// to the immutable source, never to clone inode numbers. Unknown patterns force a full scan.
-struct ScanIndex: Codable, Sendable {
-    var schema = 1
+/// Where in each file of an immutable seed a path may stand, so that a relocation of a clone of it
+/// opens only the files that hold one and looks only at those places.
+///
+/// It records raw occurrences: every offset at which the beginning that a group of patterns shares
+/// or a path hash stands, whatever comes before or after it. Context and sibling rules depend on
+/// the destination, so a relocation checks each recorded place again, as a full scan would, and
+/// finds what a full scan finds. Stamps refer to the immutable source, never to clone inode
+/// numbers. A file the index does not list, or that changed since, is scanned in full, and so is
+/// every file when a relocation looks for a pattern the index did not record.
+struct ScanIndex: Sendable {
+    static let schema: UInt32 = 2
+    private static let magic = Array("DDPI".utf8)
+
+    /// What the index knows of one file.
+    struct Entry: Sendable, Equatable {
+        let stamp: FileStamp
+        var kind = Relocator.Kind.other
+        /// Whether it holds coverage data, whose paths are compressed where no search finds them.
+        var hasCoverageData = false
+        /// Where a shared beginning of the patterns or a path hash begins, in increasing order.
+        var candidates: [Int] = []
+        /// In a precompiled module or header: where the bytes of a packed path may begin.
+        var packedHits: [Int] = []
+
+        /// Whether the file holds nothing that a relocation replaces. A precompiled module or
+        /// header may hold a packed path unless `packedHitsHold`: the index recorded what the
+        /// relocation's packed paths are searched by.
+        func holdsNothing(at file: String, packedHitsHold: Bool) -> Bool {
+            kind == .other && candidates.isEmpty && !hasCoverageData
+                && (!PackedStrings.mayOccur(in: file) || packedHitsHold && packedHits.isEmpty)
+        }
+    }
+
+    /// The patterns and path hashes whose occurrences are recorded.
     let patterns: Set<Data>
-    let absent: [String: FileStamp]
+    /// The bytes that packed paths are searched for by.
+    let packed: Set<Data>
+    /// By path relative to the root, beginning with "/".
+    let files: [String: Entry]
 
+    /// Whether every occurrence of the requested patterns is among the recorded ones.
     func supports(_ requested: [BytePattern]) -> Bool {
-        schema == 1 && requested.allSatisfy { patterns.contains(Data($0.old)) }
+        requested.allSatisfy { patterns.contains(Data($0.old)) }
     }
 
-    func canSkip(file: String, root: String, sourceRoot: String?) -> Bool {
-        guard let sourceRoot, file.hasPrefix(root + "/") else { return false }
+    /// Whether every occurrence of the packed patterns is among the recorded ones.
+    func supports(packed requested: [PackedStrings.Pattern]) -> Bool {
+        requested.allSatisfy { packed.contains(Data($0.old[$0.whole])) }
+    }
+
+    /// Whether each of `searched` begins with a recorded pattern, so that it can only occur where
+    /// one of those does: at a recorded offset.
+    func covers(_ searched: [BytePattern]) -> Bool {
+        searched.allSatisfy { pattern in patterns.contains { pattern.old.starts(with: $0) } }
+    }
+
+    /// The entry of `file` below `root`, which `clonedAs` is its path now, if the file in the seed
+    /// is as it was when indexed and the clone is still as it was cloned. Also the clone's stamp.
+    func entry(for file: String, clonedAs path: String, root: String, sourceRoot: String) -> (Entry, FileStamp)? {
+        guard file.hasPrefix(root + "/") else { return nil }
         let relative = String(file.dropFirst(root.count))
-        guard let stamp = absent[relative], stamp == FileStamp(path: sourceRoot + relative),
-            let clone = FileStamp(path: file), clone.size == stamp.size, clone.modified == stamp.modified
-        else { return false }
-        return true
+        guard let entry = files[relative], entry.stamp == FileStamp(path: sourceRoot + relative),
+            let clone = FileStamp(path: path), clone.size == entry.stamp.size, clone.modified == entry.stamp.modified
+        else { return nil }
+        return (entry, clone)
     }
 
-    static func capture(root: String, patterns: [BytePattern], hashes: PathHashes = PathHashes()) -> ScanIndex {
+    static func capture(
+        root: String, patterns: [BytePattern], hashes: PathHashes = PathHashes(), packed: [PackedStrings.Pattern] = []
+    ) -> ScanIndex {
         let files = TreeListing(root: root).files
-        let stamps = Slots<FileStamp>(count: files.count)
+        let entries = Slots<Entry>(count: files.count)
         // Context and sibling rules depend on the destination. Index raw occurrences so a
         // destination can never turn a cached negative into a match.
         let prefixes = FilePatcher.searchPrefixes(of: patterns)
+        let packedNeedles = Array(Set(packed.map { Array($0.old[$0.whole]) }))
         // Preparing an index is never urgent: relocations running meanwhile get every worker.
         ScanPool.perform(iterations: files.count, priority: .background) { index in
             let file = files[index]
-            let before = FileStamp(path: file)
-            let absent = try? withMappedFile(at: file) { bytes in
-                // Compressed coverage paths need patching even without a plain byte match.
-                guard !MachOFile.mayHoldImages(bytes) else { return false }
-                return !FilePatcher.mayContain(prefixes, hashes: hashes, in: bytes)
+            guard let before = FileStamp(path: file) else { return }
+            var entry = Entry(stamp: before, kind: Relocator.Kind(of: file))
+            if entry.kind == .other {
+                let read: Void? = try? withMappedFile(at: file) { bytes in
+                    entry.hasCoverageData = MachOFile.mayHoldImages(bytes) && CoverageData.isPresent(inFileAt: file)
+                    entry.candidates = FilePatcher.candidates(of: prefixes, hashes: hashes, in: bytes)
+                    if PackedStrings.mayOccur(in: file) {
+                        entry.packedHits = PackedStrings.hits(of: packedNeedles, in: bytes)
+                    }
+                }
+                // An empty file is not mapped and holds nothing; one that cannot be read is not indexed.
+                guard read != nil || before.size == 0 else { return }
             }
-            if absent == true, let before, before == FileStamp(path: file) { stamps.set(index, before) }
+            if before == FileStamp(path: file) { entries.set(index, entry) }
         }
-        var absent: [String: FileStamp] = [:]
-        for (file, stamp) in zip(files, stamps.all) {
-            if let stamp { absent[String(file.dropFirst(root.count))] = stamp }
+        var recorded: [String: Entry] = [:]
+        recorded.reserveCapacity(files.count)
+        for (file, entry) in zip(files, entries.all) {
+            if let entry { recorded[String(file.dropFirst(root.count))] = entry }
         }
-        return ScanIndex(patterns: Set((patterns + hashes.patterns).map { Data($0.old) }), absent: absent)
+        return ScanIndex(
+            patterns: Set((patterns + hashes.patterns).map { Data($0.old) }),
+            packed: Set(packedNeedles.map { Data($0) }), files: recorded)
+    }
+}
+
+extension ScanIndex {
+    /// The index as bytes: a magic number and the schema, the patterns, the packed needles, then
+    /// each file with its stamp, its kind and its offsets, each offset as the distance from the one
+    /// before it. Numbers are LEB128 varints except for the stamps.
+    func encoded() -> Data {
+        var data = Data(Self.magic)
+        data.appendFixed(UInt64(Self.schema), bytes: 4)
+        for set in [patterns, packed] {
+            data.appendVarint(set.count)
+            for value in set.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+                data.appendVarint(value.count)
+                data.append(value)
+            }
+        }
+        data.appendVarint(files.count)
+        for (path, entry) in files {
+            let name = Data(path.utf8)
+            data.appendVarint(name.count)
+            data.append(name)
+            for value in [
+                entry.stamp.inode, UInt64(bitPattern: entry.stamp.size),
+                UInt64(bitPattern: entry.stamp.modified), UInt64(bitPattern: entry.stamp.changed),
+            ] {
+                data.appendFixed(value, bytes: 8)
+            }
+            data.append(entry.kind.rawValue | (entry.hasCoverageData ? 0x80 : 0))
+            for offsets in [entry.candidates, entry.packedHits] {
+                data.appendVarint(offsets.count)
+                var previous = 0
+                for offset in offsets {
+                    data.appendVarint(offset - previous)
+                    previous = offset
+                }
+            }
+        }
+        return data
+    }
+
+    /// Reads what `encoded()` wrote; throws for anything else, including an index of another schema.
+    init(data: Data) throws {
+        var reader = Reader(bytes: [UInt8](data))
+        guard try reader.take(Self.magic.count) == Self.magic, try reader.fixed(4) == UInt64(Self.schema) else {
+            throw PorterError("Not a scan index of schema \(Self.schema)")
+        }
+        var sets: [Set<Data>] = []
+        for _ in 0..<2 {
+            var set: Set<Data> = []
+            for _ in 0..<(try reader.varint()) { set.insert(Data(try reader.take(try reader.varint()))) }
+            sets.append(set)
+        }
+        var files: [String: Entry] = [:]
+        let count = try reader.varint()
+        files.reserveCapacity(count)
+        for _ in 0..<count {
+            let path = String(decoding: try reader.take(try reader.varint()), as: UTF8.self)
+            let stamp = FileStamp(
+                inode: try reader.fixed(8), size: Int64(bitPattern: try reader.fixed(8)),
+                modified: Int64(bitPattern: try reader.fixed(8)), changed: Int64(bitPattern: try reader.fixed(8)))
+            let flags = try reader.take(1)[0]
+            guard let kind = Relocator.Kind(rawValue: flags & 0x7f) else { throw PorterError("Unknown kind of file") }
+            var lists: [[Int]] = []
+            for _ in 0..<2 {
+                var offsets: [Int] = []
+                let count = try reader.varint()
+                offsets.reserveCapacity(count)
+                var previous = 0
+                for _ in 0..<count {
+                    previous += try reader.varint()
+                    offsets.append(previous)
+                }
+                lists.append(offsets)
+            }
+            files[path] = Entry(
+                stamp: stamp, kind: kind, hasCoverageData: flags & 0x80 != 0, candidates: lists[0],
+                packedHits: lists[1])
+        }
+        self.init(patterns: sets[0], packed: sets[1], files: files)
+    }
+
+    private struct Reader {
+        let bytes: [UInt8]
+        var position = 0
+
+        mutating func take(_ count: Int) throws -> [UInt8] {
+            guard count >= 0, count <= bytes.count - position else { throw PorterError("Truncated scan index") }
+            defer { position += count }
+            return Array(bytes[position..<position + count])
+        }
+
+        mutating func fixed(_ count: Int) throws -> UInt64 {
+            try take(count).reversed().reduce(0) { $0 << 8 | UInt64($1) }
+        }
+
+        mutating func varint() throws -> Int {
+            var value = 0
+            var shift = 0
+            while true {
+                guard position < bytes.count, shift < 63 else { throw PorterError("Truncated scan index") }
+                let byte = bytes[position]
+                position += 1
+                value |= Int(byte & 0x7f) << shift
+                if byte & 0x80 == 0 { return value }
+                shift += 7
+            }
+        }
+    }
+}
+
+extension Data {
+    fileprivate mutating func appendVarint(_ value: Int) {
+        var value = UInt64(value)
+        while value >= 0x80 {
+            append(UInt8(value & 0x7f) | 0x80)
+            value >>= 7
+        }
+        append(UInt8(value))
+    }
+
+    /// Little-endian.
+    fileprivate mutating func appendFixed(_ value: UInt64, bytes: Int) {
+        for index in 0..<bytes { append(UInt8(truncatingIfNeeded: value >> (8 * UInt64(index)))) }
     }
 }

@@ -58,6 +58,45 @@ struct AnchorScanTests {
         }
     }
 
+    @Test("Looking only at recorded places finds what a pass through everything finds")
+    func recordedCandidates() throws {
+        let indexed = try patterns()
+        let hashes = hashes()
+        // A relocation may look for fewer patterns than the index recorded, sharing shorter beginnings.
+        let subsets = [indexed, indexed.filter { !$0.old.starts(with: bytes("/tmp")) }, Array(indexed.suffix(2))]
+        var generator = SplitMix(seed: 2112)
+        for length in Array(0...70) + [255, 4096, 65_537] {
+            for _ in 0..<10 {
+                let data = sample(&generator, length: length)
+                data.withUnsafeBytes { bytes in
+                    let candidates = FilePatcher.candidates(
+                        of: FilePatcher.searchPrefixes(of: indexed), hashes: hashes, in: bytes)
+                    for patterns in subsets {
+                        let full = FilePatcher.matches(of: patterns, hashes: hashes, in: bytes)
+                        let replayed = FilePatcher.matches(of: patterns, hashes: hashes, in: bytes, at: candidates)
+                        #expect(replayed.map(\.offset) == full.map(\.offset), "\(text(data))")
+                        #expect(replayed.map(\.pattern.old) == full.map(\.pattern.old), "\(text(data))")
+                        let near = FilePatcher.contains(patterns, near: candidates, reach: 1, in: bytes)
+                        let anywhere = !FilePatcher.matches(of: patterns, hashes: PathHashes(), in: bytes).isEmpty
+                        #expect(near == anywhere, "\(text(data))")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("A pattern that a replacement near a recorded place forms is found")
+    func formedNearCandidates() {
+        let pattern = BytePattern(old: bytes("/work/AppA"), new: bytes("/work/AppA"))
+        // `AppA` was written at offset 12 over what was recorded there; `/work/AppA` begins six bytes before.
+        let data = bytes("xxxxxx/work/AppA/yyyyyyyyyyyyyyyyyyyyyyyyyyy")
+        data.withUnsafeBytes { bytes in
+            #expect(FilePatcher.contains([pattern], near: [12], reach: 4, in: bytes))
+            #expect(!FilePatcher.contains([pattern], near: [30], reach: 4, in: bytes))
+            #expect(!FilePatcher.contains([pattern], near: [], reach: 4, in: bytes))
+        }
+    }
+
     @Test("A pattern at the very end, and one too short for a pair of bytes, are found")
     func edges() {
         let short = [BytePattern(old: bytes("/"), new: bytes("_"))]
