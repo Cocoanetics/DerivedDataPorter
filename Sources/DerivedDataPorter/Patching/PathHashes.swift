@@ -106,14 +106,15 @@ struct PathHashes: Sendable {
 
     /// Where a hash stands in `bytes` and what replaces it, in the order of the offsets.
     func matches(in bytes: UnsafeRawBufferPointer, reversed: Bool = false) -> [(offset: Int, pattern: BytePattern)] {
-        let table = reversed ? backward : forward
-        guard !table.isEmpty, bytes.count >= Self.length, let base = bytes.baseAddress else { return [] }
+        guard !(reversed ? backward : forward).isEmpty, bytes.count >= Self.length, let base = bytes.baseAddress else {
+            return []
+        }
         var found: [(offset: Int, pattern: BytePattern)] = []
         let last = bytes.count - Self.length
         var position = 0
         while position <= last, let hit = memchr(base + position, Int32(Self.dash), last - position + 1) {
             let offset = base.distance(to: hit)
-            if let key = Self.key(digitsAt: base + offset + 1), let pattern = table[key] {
+            if let pattern = pattern(at: offset, in: bytes, reversed: reversed) {
                 found.append((offset, pattern))
                 position = offset + Self.length
             } else {
@@ -121,6 +122,14 @@ struct PathHashes: Sendable {
             }
         }
         return found
+    }
+
+    /// What replaces the hash that begins with the `-` at `offset`, if one does.
+    func pattern(at offset: Int, in bytes: UnsafeRawBufferPointer, reversed: Bool = false) -> BytePattern? {
+        guard offset + Self.length <= bytes.count, let base = bytes.baseAddress, bytes[offset] == Self.dash,
+            let key = Self.key(digitsAt: base + offset + 1)
+        else { return nil }
+        return (reversed ? backward : forward)[key]
     }
 
     /// Replaces the hashes in `bytes`; returns how many there were.

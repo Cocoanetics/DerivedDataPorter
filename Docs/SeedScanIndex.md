@@ -80,3 +80,32 @@ The first benchmark discovered a missing source-database lookup before the
 destination existed; the source-hash regression test now covers that case.
 Repeated tree enumeration remains a separate cost tracked in
 [issue #11](https://github.com/Cocoanetics/DerivedDataPorter/issues/11).
+
+## Single-pass search (21 December 2026)
+
+File patching and index preparation used to search a file once for each group of
+patterns that begin alike (`memmem`), and once more for the `-` of path hashes
+(`memchr`). Both now make one pass: each byte is looked up in a table of the bytes
+a pattern or hash begins with, and only there the two-byte pair it starts. Every
+group keeps its own resume position, so the matches are exactly those of the
+previous per-group search; `AnchorScanTests` compares both on generated data at
+every alignment, and the previous search remains for patterns shorter than two
+bytes.
+
+Measured on 23,949 randomly chosen files (1.63 GB) of a relocated
+`labs/MissionControl` build folder (SwiftPM scratch and Xcode DerivedData), with
+that worktree's and scratch's paths as the five patterns (three groups) and one
+path hash. Each file was copied into memory first, so page faults are excluded;
+thread CPU time over three rounds, release build:
+
+| Search | Before (CPU s) | After (CPU s) | Speed-up | Results |
+| --- | ---: | ---: | ---: | --- |
+| File patching matches | 7.29 | 2.60 | 2.8x | 615,205 identical |
+| Index preparation (any match) | 3.57 | 0.67 | 5.3x | 8,644 identical |
+
+Over the whole folder (241,399 files, 57.56 GB, read through mappings on a host
+at load average 28), both searches found the same 7,481,478 matches, but wall
+time was bound by reading the files (0.2 to 0.3 GB/s) rather than by searching.
+The gain is CPU: the cores a relocation occupies while compilers run. Vector
+comparisons with Swift's `SIMD16<UInt8>` were measured too and were slower than
+`memmem` (0.3 GB/s), so the scan stays scalar.

@@ -1,0 +1,91 @@
+import Testing
+
+@testable import DerivedDataPorter
+
+@Suite("Searching for many patterns in one pass")
+struct AnchorScanTests {
+    private let source = "/work/AppA/Sources/net/http.c"
+
+    private func hashes() -> PathHashes {
+        let hash = text(md5Hex(bytes(source)))
+        return PathHashes(nodes: [bytes(source), bytes("/work/AppA/build/http-\(hash).o")]) {
+            $0.replacingOccurrences(of: "/work/AppA", with: "/work/AppB")
+        }
+    }
+
+    private func patterns() throws -> [BytePattern] {
+        // The last one overlaps itself: a search for it goes on behind each match.
+        try PathMapping(pairs: [
+            .init(old: "/work/AppA", new: "/work/AppB"),
+            .init(old: "/work/AppA-build", new: "/work/AppB-build"),
+            .init(old: "/tmp/AppA", new: "/tmp/AppB"),
+        ]).patterns + [BytePattern(old: bytes("/x/x/"), new: bytes("/y/y/"))]
+    }
+
+    /// Text made of the pieces the patterns are made of, and of pieces that only begin like them.
+    private func sample(_ generator: inout some RandomNumberGenerator, length: Int) -> [UInt8] {
+        let hash = text(md5Hex(bytes(source)))
+        let pieces = [
+            "/work/AppA", "/work/AppA-build/", "/work/AppA/x", #"\/work\/AppA"#, "/tmp/AppA", "/work/App", "/w", "/x",
+            "/",
+            "\\", "-", "-\(hash)", "-\(hash.prefix(20))", "-0", "AppA", "\0", " ", "\"", "x",
+        ].map(bytes)
+        var result: [UInt8] = []
+        while result.count < length { result += pieces.randomElement(using: &generator)! }
+        return Array(result.prefix(length))
+    }
+
+    @Test("One pass finds what a pass for each pattern finds, in every block position")
+    func agreesWithOnePassPerPattern() throws {
+        let patterns = try patterns()
+        let hashes = hashes()
+        try #require(hashes.count == 1)
+        var generator = SplitMix(seed: 1619)
+        for length in Array(0...70) + [255, 4096, 65_537] {
+            for _ in 0..<20 {
+                let data = sample(&generator, length: length)
+                data.withUnsafeBytes { bytes in
+                    let single = FilePatcher.matches(of: patterns, hashes: hashes, in: bytes)
+                    let reference = FilePatcher.matchesOneByOne(of: patterns, hashes: hashes, in: bytes)
+                    #expect(single.map(\.offset) == reference.map(\.offset), "\(text(data))")
+                    #expect(single.map(\.pattern.old) == reference.map(\.pattern.old), "\(text(data))")
+
+                    let needles = FilePatcher.searchPrefixes(of: patterns)
+                    let anywhere = !needles.allSatisfy { !data.contains($0) } || !hashes.matches(in: bytes).isEmpty
+                    #expect(FilePatcher.mayContain(needles, hashes: hashes, in: bytes) == anywhere, "\(text(data))")
+                }
+            }
+        }
+    }
+
+    @Test("A pattern at the very end, and one too short for a pair of bytes, are found")
+    func edges() {
+        let short = [BytePattern(old: bytes("/"), new: bytes("_"))]
+        let long = [BytePattern(old: bytes("/work/AppA"), new: bytes("/work/AppB"))]
+        for prefix in 0..<40 {
+            let data = bytes(String(repeating: "x", count: prefix) + "/work/AppA")
+            data.withUnsafeBytes { bytes in
+                #expect(FilePatcher.matches(of: long, hashes: PathHashes(), in: bytes).map(\.offset) == [prefix])
+                #expect(
+                    FilePatcher.matches(of: short, hashes: PathHashes(), in: bytes).map(\.offset) == [
+                        prefix, prefix + 5,
+                    ])
+            }
+        }
+        #expect(AnchorScan(needles: [bytes("/")], hashes: false) == nil)
+        #expect(AnchorScan(needles: [], hashes: false) != nil)
+    }
+}
+
+/// Numbers that are the same in every run.
+private struct SplitMix: RandomNumberGenerator {
+    var seed: UInt64
+
+    mutating func next() -> UInt64 {
+        seed &+= 0x9E37_79B9_7F4A_7C15
+        var value = seed
+        value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+        return value ^ (value >> 31)
+    }
+}
