@@ -62,6 +62,25 @@ struct IndexStoreTests {
         }
     }
 
+    @Test("Once cancelled, the units not yet begun keep their names")
+    func stopsWhenCancelled() throws {
+        try withScratchFolder { folder in
+            let old = folder + "/AppA"
+            let new = folder + "/AppB"
+            let units = new + "/.build/index/store/v5/units"
+            try makeFolder(units)
+            let mapping = try PathMapping(pairs: [.init(old: old, new: new)])
+            let object = "/.build/out/main.o"
+            let oldName = IndexStoreRelocator.unitName(forOutputPath: old + object)
+            try write(unit([new, new + object]), to: units + "/" + oldName)
+
+            let outcome = IndexStoreRelocator.relocate(
+                root: new + "/.build", mapping: mapping, isCancelled: { true })
+            #expect(outcome.renamedUnits == 0)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: units) == [oldName])
+        }
+    }
+
     @Test("The unit of a module is found under its old name as well, and under the one a link leads to")
     func linksModuleUnits() throws {
         try withScratchFolder { folder in

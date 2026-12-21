@@ -197,7 +197,10 @@ print(report.summary)       // the table the command prints
 
 `run()` blocks and uses all cores, so call it off the main actor. It throws a `PorterError`
 when the paths differ in length, the destination exists or the folder cannot be copied; remove
-the new build folder then and build from nothing. `otherFolders:` takes the pairs of
+the new build folder then and build from nothing. `run(isCancelled:progress:)` stops a relocation
+between steps and files and throws `CancellationError`, which leaves the new build folder to be
+removed the same way; `progress` is told each step and, for the steps that go through files, how
+many of them are done. `otherFolders:` takes the pairs of
 `--from-other` and `--to-other`. `BuildFolder.files(in:mentioning:)` is the `check` command,
 `BuildFolder.xcodeFolderSuffix(forPath:)` the `xcode-suffix` command.
 

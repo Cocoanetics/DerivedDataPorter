@@ -90,8 +90,11 @@ enum IndexStoreRelocator {
     /// Gives the unit files the names of their new paths. `root` is an already patched tree in
     /// which precompiled modules have their new names, `outcome` what `dropCaches` reported. The
     /// units it renames or links are noted in `listing`, which lists `root` otherwise.
+    /// `isCancelled` is asked before every 128 units of a folder; once it is true, the units not yet
+    /// begun keep their names.
     static func relocate(
-        root: String, mapping: PathMapping, outcome: Outcome = Outcome(), listing: TreeListing? = nil
+        root: String, mapping: PathMapping, outcome: Outcome = Outcome(), listing: TreeListing? = nil,
+        isCancelled: @Sendable () -> Bool = { false }
     ) -> Outcome {
         var outcome = outcome
         let listing = listing ?? TreeListing(root: root)
@@ -102,8 +105,11 @@ enum IndexStoreRelocator {
 
         // A unit is named after a hash of its output path. Xcode passes a path relative to the build
         // directory, so its units keep their names; sourcekit-lsp passes an absolute one.
-        for directory in listing.directories where (directory as NSString).lastPathComponent == "units" {
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [] {
+        stores: for directory in listing.directories where (directory as NSString).lastPathComponent == "units" {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+            for (position, name) in names.enumerated() {
+                // The units renamed before a stop are still noted in the listing.
+                if position % 128 == 0, isCancelled() { break stores }
                 guard let dash = name.lastIndex(of: "-") else { continue }
                 let base = String(name[..<dash])
                 let path = directory + "/" + name

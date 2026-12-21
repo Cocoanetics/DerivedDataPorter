@@ -8,7 +8,7 @@ import Foundation
 ///     ).run()
 ///
 /// `run()` blocks and shares a bounded utility pool with other relocations, so call it off the main actor. When it
-/// throws, remove the new build folder and build from nothing.
+/// throws, including when it was cancelled, remove the new build folder and build from nothing.
 public struct Relocation: Sendable {
     let oldWorktree: String
     let newWorktree: String
@@ -93,18 +93,37 @@ public struct Relocation: Sendable {
         try JSONEncoder().encode(index).write(to: url, options: .atomic)
     }
 
+    // The steps depend on their order, and each is told to the caller and can be cancelled before it begins.
+    // swiftlint:disable function_body_length
     /// Clones and patches the build folder. Throws a `PorterError` if the destination exists or
     /// the folder cannot be copied; everything it merely could not reproduce is in the report.
-    public func run(indexAt indexURL: URL? = nil) throws -> Report {
+    ///
+    /// - Parameters:
+    ///   - indexURL: A seed index written by `prepareIndex(at:)` for the old build folder.
+    ///   - isCancelled: Asked between the steps and between the files of a step, from any thread and
+    ///     often, so it should be quick. Once it returns true, `run()` throws `CancellationError`
+    ///     soon after: a file, a database or a compiler run that has begun is finished first. The
+    ///     new build folder is left half patched then, as after any other error.
+    ///   - progress: Told the step that begins, with no total, and for the steps that go through
+    ///     files how many of them are done of how many. It is called from the thread the step runs
+    ///     on, one call at a time, so it should be quick as well.
+    public func run(
+        indexAt indexURL: URL? = nil, isCancelled: @escaping @Sendable () -> Bool = { false },
+        progress: @escaping @Sendable (_ step: String, _ completed: Int, _ total: Int?) -> Void = { _, _, _ in }
+    ) throws -> Report {
+        let monitor = Monitor(isCancelled: isCancelled, progress: progress)
         var report = Report()
         let start = Date()
+        try monitor.checkCancellation()
         if clones {
+            monitor.progress("clone", 0, nil)
             guard !FileManager.default.fileExists(atPath: newDerivedData) else {
                 throw PorterError("\(newDerivedData) already exists; remove it or pass --in-place")
             }
             try Relocator.clone(from: oldDerivedData, to: newDerivedData)
         }
         report.cloneDuration = Date().timeIntervalSince(start)
+        try monitor.checkCancellation()
         if !keepsLogs {
             // Build logs are compressed, cannot be patched, and are not build inputs.
             for root in buildRoots { try? FileManager.default.removeItem(atPath: root + "/Logs") }
@@ -113,15 +132,21 @@ public struct Relocation: Sendable {
         let patchStart = Date()
         let tally = Tally()
         let intermediates = intermediatesFolders(at: newDerivedData)
+        monitor.progress("preparing", 0, nil)
         renamePluginOutputs()
         // Read before anything is patched: the build databases still name every file as it was built.
         var mapping = mapping
         mapping.hashes = Relocator.pathHashes(in: intermediates, mapping: mapping)
         var stepStart = Date()
+        func begin(_ step: String) throws {
+            try monitor.checkCancellation()
+            monitor.progress(step, 0, nil)
+        }
         func finish(_ step: String) {
             report.stepDurations.append((step, Date().timeIntervalSince(stepStart)))
             stepStart = Date()
         }
+        try begin("headers")
         let buildData = intermediates.map { $0 + "/XCBuildData" }
         // Before anything is patched as well: a folder's number is checked against the command
         // line it was computed from.
@@ -132,55 +157,70 @@ public struct Relocation: Sendable {
         mapping.folderNumbers = renumbered.patterns
         mapping.resizedFolders = renumbered.resized
         if !headers.folders.isEmpty || headers.unexplained > 0 { finish("headers") }
+        try begin("listing")
         // The one walk through the folder. Each step below that renames, adds or removes something
         // notes it in the listing, so that the steps after it need not walk the folder again.
         let listing = TreeListing(root: newDerivedData)
         finish("listing")
+        try begin("caches")
         let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping, listing: listing)
         finish("caches")
+        try monitor.checkCancellation()
         // What was cloned just now has never run. A folder that was there already may have.
         let index = indexURL.flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONDecoder().decode(ScanIndex.self, from: $0) }
         let untouched = Relocator.patchTree(
             at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
-            index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing)
+            index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing, monitor: monitor)
         finish("files")
+        try monitor.checkCancellation()
         if alignsSourceTimes {
             // Before the modules: a module is only emitted again if its sources are as they were built.
-            Relocator.syncSourceTimes(from: oldWorktree, to: newWorktree, tally: tally)
+            Relocator.syncSourceTimes(from: oldWorktree, to: newWorktree, tally: tally, monitor: monitor)
             finish("source times")
+            try monitor.checkCancellation()
         }
         for folder in buildData {
             // Before the signatures: a rule is found and signed under the name of its task.
             if !mapping.resizedFolders.isEmpty {
+                try begin("headers")
                 report.headers.notes += PrecompiledHeaders.rewrite(buildData: folder, mapping: mapping)
                 finish("headers")
             }
+            try begin("plugins")
             let customTasks = try CustomTaskName.relocate(buildData: folder, mapping: mapping)
             mapping.taskHashes += customTasks.hashes
             report.customTasks.add(customTasks.outcome)
             finish("plugins")
+            try begin("signatures")
             report.signatures.add(try SignatureRelocator.relocate(buildData: folder, mapping: mapping))
             finish("signatures")
+            try begin("swift driver")
             report.buildRecords.add(SwiftDriverRecord.relocate(buildData: folder, mapping: mapping))
             finish("swift driver")
         }
+        try begin("plugins")
         report.plugins = PluginRecord.relocate(root: newDerivedData, mapping: mapping)
         finish("plugins")
         if refreshesModules {
+            try begin("modules")
             let mapping = mapping
             report.modules = ModuleRelocator.relocate(
                 buildData: buildData, root: newDerivedData, oldPath: { mapping.reversing(in: $0) },
-                listing: listing)
+                listing: listing, isCancelled: isCancelled)
+            try monitor.checkCancellation()
             report.stepDurations += report.modules.durations.map { ("modules: " + $0.part, $0.duration) }
             stepStart = Date()
         }
+        try begin("index")
         report.index = IndexStoreRelocator.relocate(
-            root: newDerivedData, mapping: mapping, outcome: dropped, listing: listing)
+            root: newDerivedData, mapping: mapping, outcome: dropped, listing: listing, isCancelled: isCancelled)
         finish("index")
+        try begin("directories")
         report.restoredDirectoryTimes = Relocator.restoreDirectoryTimes(
             from: oldDerivedData, to: newDerivedData, mapping: mapping, listing: listing)
         finish("directories")
+        try monitor.checkCancellation()
         report.patchDuration = Date().timeIntervalSince(patchStart)
 
         // The check looks for the paths themselves, absolute, relative to a folder above them and
@@ -190,21 +230,17 @@ public struct Relocation: Sendable {
             at: newDerivedData,
             patterns: PathMapping.patterns(finding: moved) + mapping.relativePatterns,
             packed: PackedStrings.patterns(finding: moved), untouched: untouched, includesProfiles: false,
-            scanTally: tally, listing: listing)
+            scanTally: tally, listing: listing, monitor: monitor)
         finish("leftovers")
+        try monitor.checkCancellation()
         report.tally = tally
         // SDK modules inside the folder get names that hash its path; see Docs/Modules.md.
         report.refreshedModules = refreshesModules
-        report.hasPrivateSDKModules = intermediates.contains {
-            let products = ($0 as NSString).deletingLastPathComponent
-            let root =
-                (products as NSString).lastPathComponent == "Build"
-                ? (products as NSString).deletingLastPathComponent : products
-            return FileManager.default.fileExists(atPath: root + "/SDKExplicitPrecompiledModules")
-        }
+        report.hasPrivateSDKModules = hasPrivateSDKModules(intermediates: intermediates)
         report.totalDuration = Date().timeIntervalSince(start)
         return report
     }
+    // swiftlint:enable function_body_length
 }
 
 extension Relocation {
@@ -224,6 +260,17 @@ extension Relocation {
         let roots = [root, root + "/DerivedData"].flatMap { [$0, $0 + "/Index.noindex"] }
         return roots.flatMap { root in ["Build", "out"].map { root + "/" + $0 + "/Intermediates.noindex" } }
             .filter { FileManager.default.fileExists(atPath: $0 + "/XCBuildData") }
+    }
+
+    /// Whether a build keeps its SDK modules inside the build folder, which makes their names hash its path.
+    private func hasPrivateSDKModules(intermediates: [String]) -> Bool {
+        intermediates.contains {
+            let products = ($0 as NSString).deletingLastPathComponent
+            let root =
+                (products as NSString).lastPathComponent == "Build"
+                ? (products as NSString).deletingLastPathComponent : products
+            return FileManager.default.fileExists(atPath: root + "/SDKExplicitPrecompiledModules")
+        }
     }
 
     /// The folders that the build tool plugins of a root package write to are named after the
