@@ -115,6 +115,55 @@ struct ScanPoolTests {
         #expect(activity.peak >= 2)
     }
 
+    @Test(
+        "Foreground helpers wait for the places background work still holds",
+        .enabled(if: ScanPool.workerCount > 1))
+    func foregroundGetsHeldPlaces() {
+        let holding = Activity()
+        let gate = NSLock()
+        gate.lock()
+        let background = DispatchGroup()
+        DispatchQueue.global().async(group: background) {
+            // One chunk per worker, each held at its first file until the gate opens.
+            ScanPool.perform(iterations: ScanPool.workerCount * 128, priority: .background) { index in
+                guard index.isMultiple(of: 128) else { return }
+                holding.lock.withLock { holding.active += 1 }
+                gate.lock()
+                gate.unlock()
+            }
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while holding.lock.withLock({ holding.active }) < ScanPool.workerCount, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        let activity = Activity()
+        let foreground = DispatchGroup()
+        DispatchQueue.global().async(group: foreground) {
+            ScanPool.perform(iterations: 1024) { _ in
+                // The first files hold on until a second worker is busy too; a serial pass never has one.
+                activity.lock.withLock {
+                    activity.active += 1
+                    activity.peak = max(activity.peak, activity.active)
+                }
+                let deadline = Date().addingTimeInterval(1)
+                while activity.lock.withLock({ activity.peak < 2 && activity.completed == 0 }), Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.001)
+                }
+                activity.lock.withLock {
+                    activity.active -= 1
+                    activity.completed += 1
+                }
+            }
+        }
+        // Give the foreground helpers time to find every place taken.
+        Thread.sleep(forTimeInterval: 0.2)
+        gate.unlock()
+        background.wait()
+        foreground.wait()
+        #expect(activity.completed == 1024)
+        #expect(activity.peak >= 2)
+    }
+
     @Test("Foreground and background jobs together share the limit and complete")
     func mixedPriorities() {
         let activity = Activity()

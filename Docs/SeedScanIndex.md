@@ -33,6 +33,7 @@ change the module compiler's existing scheduling.
 Index preparation uses the same workers at background priority: while any other
 job is running or waiting, it takes no worker, so a relocation that starts during
 preparation is delayed by at most the chunks of 128 files it was already scanning.
+The relocation's workers wait for those places instead of leaving it to fewer.
 Preparation continues once no other job is left, and alone it uses every worker.
 
 The CLI exposes the same operations:

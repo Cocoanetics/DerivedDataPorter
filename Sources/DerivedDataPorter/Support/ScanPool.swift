@@ -9,8 +9,9 @@ import Foundation
 /// keeps the limit free of deadlocks when every thread of a pool is a caller.
 ///
 /// A background job takes no place while a foreground job is open, so it never slows one down
-/// by more than the chunks it is already running. It waits, rather than gives up, and takes
-/// places again once no foreground job is left.
+/// by more than the chunks it is already running. Helpers wait, holding nothing, for places that
+/// are bound to come to their job: a foreground helper for those background chunks, a background
+/// helper for the end of foreground work. They leave once their job has no chunk left.
 enum ScanPool {
     enum Priority: Sendable {
         case foreground
@@ -37,7 +38,7 @@ enum ScanPool {
             DispatchQueue.global(qos: .utility).async { job.help(workers) }
         }
         while workers.acquire(for: priority, waiting: true) {
-            defer { workers.release() }
+            defer { workers.release(for: priority) }
             guard job.runNextChunk() else { break }
         }
         job.close()
@@ -49,6 +50,7 @@ enum ScanPool {
         private let condition = NSCondition()
         private let limit: Int
         private var busy = 0
+        private var busyInBackground = 0
         private var foreground = 0
 
         init(limit: Int) { self.limit = limit }
@@ -70,25 +72,33 @@ enum ScanPool {
         }
 
         /// Takes a place; waits for one only if `waiting`, which is never while holding one.
-        /// A background job gets none while a foreground job is open. Its helpers wait for that
-        /// to end, holding nothing, so that they rejoin; they leave once `wanted` is false.
+        /// A background job gets none while a foreground job is open. A helper also waits, holding
+        /// nothing, while the place it needs is bound to come to it, and leaves once `wanted` is false.
         func acquire(for priority: Priority, waiting: Bool, while wanted: () -> Bool = { true }) -> Bool {
             condition.lock()
             defer { condition.unlock() }
             while busy >= limit || (priority == .background && foreground > 0) {
-                let yielding = priority == .background && foreground > 0
-                guard waiting || yielding, wanted() else { return false }
+                // Background work takes no new place while foreground work is open, so each one
+                // it holds goes to foreground work, and foreground work in turn ends.
+                let comesBack =
+                    switch priority {
+                    case .foreground: busyInBackground > 0
+                    case .background: foreground > 0
+                    }
+                guard waiting || comesBack, wanted() else { return false }
                 condition.wait()
             }
             busy += 1
+            if priority == .background { busyInBackground += 1 }
             Thread.current.threadDictionary[Self.key] = true
             return true
         }
 
-        func release() {
+        func release(for priority: Priority) {
             Thread.current.threadDictionary[Self.key] = nil
             condition.lock()
             busy -= 1
+            if priority == .background { busyInBackground -= 1 }
             // Waiters of either priority may be asleep, and only some of them can take the place.
             condition.broadcast()
             condition.unlock()
@@ -130,8 +140,8 @@ enum ScanPool {
             return next < chunks
         }
 
-        /// A helper joins only while the job is open and a place is free, and leaves when either ends.
-        /// A background helper also stays through foreground work, as long as chunks are left.
+        /// A helper joins only while the job is open. It leaves once no chunk is left, or once no place
+        /// is free or bound to come to its job (see `Workers.acquire`).
         func help(_ workers: Workers) {
             condition.lock()
             guard !isClosed else {
@@ -142,7 +152,7 @@ enum ScanPool {
             condition.unlock()
             // The last chunk is taken by a worker whose release wakes a helper waiting here.
             while workers.acquire(for: priority, waiting: false, while: { hasChunksLeft }) {
-                defer { workers.release() }
+                defer { workers.release(for: priority) }
                 guard runNextChunk() else { break }
             }
             condition.lock()
