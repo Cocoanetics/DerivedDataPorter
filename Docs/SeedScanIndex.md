@@ -1,28 +1,48 @@
 # Reusing a seed scan
 
-`Relocation.prepareIndex(at:)` records which unchanged files contain none of the
-relocation's raw byte patterns. Capture it while the seed is immutable, before
-publishing the seed, and store the JSON outside its build tree. Construct that
+`Relocation.prepareIndex(at:)` records, for every file of the seed, where a path
+of the relocation may stand in it: each offset at which a beginning that a group of
+the relocation's raw byte patterns shares, or a path hash, occurs. It also records
+what kind of file it is (SQLite database, profile or other), whether it holds
+coverage data and, in a precompiled module or header, where the bytes that packed
+paths are searched by occur. Capture it while the seed is immutable, before
+publishing the seed, and store it outside its build tree. Construct that
 relocation from the captured seed to a representative destination with the same
 slot layout. The index depends on the old patterns, not their replacement bytes.
+It is a binary file (schema 2); an index written by 0.1.4 or earlier is not read,
+and the relocation scans in full until the seed is indexed again.
 
 Pass the index URL to `Relocation.run(indexAt:)` for each consumer. All requested
 patterns, including path hashes, must be covered by the index. Missing, unreadable,
-unsupported or incompatible indexes fall back to the full scan. Before skipping a
-file, the consumer checks the original seed's inode, size, modification and change
-times, and the clone's size and modification time. Hold the seed's read lease
-throughout capture and consumption; these checks do not replace that lease.
+unsupported or incompatible indexes fall back to the full scan. Before using a
+file's record, the consumer checks the original seed's inode, size, modification
+and change times, and the clone's size and modification time. Hold the seed's read
+lease throughout capture and consumption; these checks do not replace that lease.
 
-Only negative results are reused. Raw occurrences are indexed without destination
-context or sibling exclusions. Mach-O images and archives remain candidates even
-without plain matches because they may contain compressed coverage paths. SQLite
-and packed-data patching still run. The final leftover check remains enabled.
+A file whose record holds no offset, no coverage data and no packed path is not
+opened at all. A file with offsets is mapped, and only the recorded offsets are
+looked at, so only the pages around them are read: patching it costs its matches,
+not its size, and a clone keeps sharing the blocks that are not written. Raw
+occurrences are recorded without destination context or sibling exclusions, and
+each recorded place is checked again with them, so a relocation finds exactly what
+a full scan would find. A file that is not in the index, or that changed since it
+was indexed, is scanned in full. SQLite databases are still patched through SQLite.
 An in-place relocation does not consume an index.
 
+The final check for leftover paths then reads only what can hold one: a file
+patched at recorded places that is still as the patch step left it is looked at
+around those places and the replacements written there, since a path it searches
+for begins with a recorded pattern and can stand nowhere else. Files the index
+showed to hold no path are skipped as before, and every other file that was
+written, created or changed is read in full. Files with coverage data, whose lists
+are written again elsewhere in the file, are read in full too. `--verify-all`
+(`verifiesAll:`) reads every patched or changed file in full, as earlier versions did.
+
 `Report.scannedBytes` counts bytes mapped for plain pattern searches during file
-patching and final verification, including repeated reads. It excludes index
-preparation, SQLite queries and packed decoding. `patchedFiles` and `indexedFiles`
-count patched files and files whose plain scan was skipped, respectively.
+patching and final verification, including repeated reads; pages read around
+recorded places are not counted. It excludes index preparation, SQLite queries and
+packed decoding. `patchedFiles`, `indexedFiles` and `recordedFiles` count patched
+files, files the index let skip unopened, and files patched at recorded places.
 
 File patching, leftover checks, source comparison and module-cache scans share a
 process-wide utility queue with at most four workers and never more than half the
@@ -40,8 +60,8 @@ The CLI exposes the same operations:
 
 ```sh
 # Supply the same path arguments to both commands. Index creation only reads the seed.
-ddporter relocate <path arguments> --scan-index /cache/seed-index.json --prepare-index-only
-ddporter relocate <path arguments> --scan-index /cache/seed-index.json
+ddporter relocate <path arguments> --scan-index /cache/seed-index --prepare-index-only
+ddporter relocate <path arguments> --scan-index /cache/seed-index
 ```
 
 ## MissionControl seed measurement (20 December 2026)

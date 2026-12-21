@@ -57,6 +57,13 @@ struct Relocate: ParsableCommand {
             """)
     var skipModules = false
 
+    @Flag(
+        help: """
+            Read every patched or changed file in the final check for old paths, also those that \
+            --scan-index let patch at recorded places only.
+            """)
+    var verifyAll = false
+
     @Option(help: "Read a seed scan index, or write it with --prepare-index-only.")
     var scanIndex: String?
 
@@ -82,7 +89,8 @@ struct Relocate: ParsableCommand {
             clones: !inPlace,
             alignsSourceTimes: !noSourceTimes,
             keepsLogs: keepLogs,
-            refreshesModules: !skipModules
+            refreshesModules: !skipModules,
+            verifiesAll: verifyAll
         )
         let indexURL = scanIndex.map { URL(fileURLWithPath: $0) }
         if prepareIndexOnly, let indexURL {
@@ -93,7 +101,7 @@ struct Relocate: ParsableCommand {
         print(report.summary)
         print(
             "scan: \(report.scannedBytes) bytes, \(report.indexedFiles) indexed files skipped, "
-                + "\(report.patchedFiles) patched files"
+                + "\(report.recordedFiles) patched at recorded offsets, \(report.patchedFiles) patched files"
         )
     }
 }

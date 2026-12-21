@@ -18,6 +18,7 @@ public struct Relocation: Sendable {
     let alignsSourceTimes: Bool
     let keepsLogs: Bool
     let refreshesModules: Bool
+    let verifiesAll: Bool
     let mapping: PathMapping
     /// How many of the mapping's pairs are paths of folders: the worktree, the build folder and
     /// the other folders. The pairs after them are names.
@@ -42,11 +43,14 @@ public struct Relocation: Sendable {
     ///   - refreshesModules: Give Swift modules the module names of the new paths, which runs the
     ///     Swift compiler the folder was built with once per target. Without it, the first edit of a
     ///     target recompiles every target that imports it; see Docs/Modules.md.
+    ///   - verifiesAll: Read every file that was patched or changed in the final check for old
+    ///     paths. Without it, a file that a seed index let patch at the places it recorded is only
+    ///     looked at around those places.
     public init(
         oldWorktree: String, newWorktree: String, oldBuildFolder oldDerivedData: String,
         newBuildFolder newDerivedData: String, otherFolders: [(old: String, new: String)] = [],
         clones: Bool = true, alignsSourceTimes: Bool = true, keepsLogs: Bool = false,
-        refreshesModules: Bool = true
+        refreshesModules: Bool = true, verifiesAll: Bool = false
     ) throws {
         // A destination may not exist yet, so only its parent can be resolved.
         func canonicalDestination(_ path: String) -> String {
@@ -65,6 +69,7 @@ public struct Relocation: Sendable {
         self.alignsSourceTimes = alignsSourceTimes
         self.keepsLogs = keepsLogs
         self.refreshesModules = refreshesModules
+        self.verifiesAll = verifiesAll
         let oldFolder = URL(fileURLWithPath: self.oldWorktree).lastPathComponent
         let newFolder = URL(fileURLWithPath: self.newWorktree).lastPathComponent
         // A distinctive folder name is replaced wherever it stands. That covers every place in
@@ -89,8 +94,13 @@ public struct Relocation: Sendable {
         var mapping = mapping
         let folders = intermediatesFolders(at: oldDerivedData)
         mapping.hashes = Relocator.pathHashes(in: folders, mapping: mapping, readOnly: true)
-        let index = ScanIndex.capture(root: oldDerivedData, patterns: mapping.bytePatterns, hashes: mapping.hashes)
-        try JSONEncoder().encode(index).write(to: url, options: .atomic)
+        // What the patch step replaces and what the final check looks for.
+        let packed =
+            PackedStrings.patterns(for: mapping.pairs.filter { $0.old != $0.new })
+            + PackedStrings.patterns(finding: Array(mapping.pairs.prefix(movedPaths)))
+        let index = ScanIndex.capture(
+            root: oldDerivedData, patterns: mapping.bytePatterns, hashes: mapping.hashes, packed: packed)
+        try index.encoded().write(to: url, options: .atomic)
     }
 
     // The steps depend on their order, and each is told to the caller and can be cancelled before it begins.
@@ -167,9 +177,8 @@ public struct Relocation: Sendable {
         finish("caches")
         try monitor.checkCancellation()
         // What was cloned just now has never run. A folder that was there already may have.
-        let index = indexURL.flatMap { try? Data(contentsOf: $0) }
-            .flatMap { try? JSONDecoder().decode(ScanIndex.self, from: $0) }
-        let untouched = Relocator.patchTree(
+        let index = indexURL.flatMap { try? Data(contentsOf: $0) }.flatMap { try? ScanIndex(data: $0) }
+        let patched = Relocator.patchTree(
             at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
             index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing, monitor: monitor)
         finish("files")
@@ -226,10 +235,15 @@ public struct Relocation: Sendable {
         // The check looks for the paths themselves, absolute, relative to a folder above them and
         // packed, which is what it promises, not for the shorter patterns derived from them.
         let moved = Array(mapping.pairs.prefix(movedPaths))
+        let searched = PathMapping.patterns(finding: moved) + mapping.relativePatterns
+        let packed = PackedStrings.patterns(finding: moved)
+        // Where the index recorded every place a searched path can stand, the patched files are
+        // looked at only there.
+        let isTargeted = !verifiesAll && index?.covers(searched) == true
         report.leftovers = Relocator.leftovers(
-            at: newDerivedData,
-            patterns: PathMapping.patterns(finding: moved) + mapping.relativePatterns,
-            packed: PackedStrings.patterns(finding: moved), untouched: untouched, includesProfiles: false,
+            at: newDerivedData, patterns: searched, packed: packed, untouched: patched.untouched,
+            recorded: isTargeted ? patched.recorded : [:], reach: patched.reach,
+            packedHitsHold: index?.supports(packed: packed) == true, includesProfiles: false,
             scanTally: tally, listing: listing, monitor: monitor)
         finish("leftovers")
         try monitor.checkCancellation()
@@ -308,7 +322,10 @@ extension Relocation {
         /// Does not include SQLite queries, packed decoding, or seed index preparation.
         public var scannedBytes: Int { tally["scannedBytes"] }
         public var patchedFiles: Int { tally["patchedFiles"] }
+        /// Files a seed index showed to hold no old path, which were not opened.
         public var indexedFiles: Int { tally["indexedFiles"] }
+        /// Files patched only at the places a seed index recorded, without a scan.
+        public var recordedFiles: Int { tally["recordedFiles"] }
 
         /// Signatures and hashes that were recomputed for the new paths.
         public var recomputedSignatures: Int { signatures.rewritten + buildRecords.rewritten }

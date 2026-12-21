@@ -120,42 +120,78 @@ enum PackedStrings {
     }
 
     /// Where the patterns occur in a file, each with the offset of the first byte it touches.
-    static func matches(of patterns: [Pattern], inFileAt path: String) throws -> [(offset: Int, pattern: Pattern)] {
-        try withMappedFile(at: path) { bytes in
-            guard let base = bytes.baseAddress else { return [] }
-            var found: [(offset: Int, pattern: Pattern)] = []
-            for pattern in patterns where pattern.old.count <= bytes.count {
-                let whole = pattern.whole
-                let needle = Array(pattern.old[whole])
-                let last = pattern.old.count - 1
-                var position = 0
-                while position <= bytes.count - needle.count,
-                    let hit = memmem(base + position, bytes.count - position, needle, needle.count)
-                {
-                    position = base.distance(to: hit) + 1
-                    let offset = base.distance(to: hit) - whole.lowerBound
-                    guard offset >= 0, offset + pattern.old.count <= bytes.count,
-                        bytes[offset] & pattern.mask[0] == pattern.old[0],
-                        bytes[offset + last] & pattern.mask[last] == pattern.old[last],
-                        !pattern.namesSibling(in: bytes, at: offset)
-                    else { continue }
-                    // The longer paths were looked for first: a path inside one of them is part of it.
-                    let start = offset * 8 + pattern.shift
-                    let isInside = found.contains { other in
-                        let otherStart = other.offset * 8 + other.pattern.shift
-                        return start < otherStart + other.pattern.bitCount && otherStart < start + pattern.bitCount
-                    }
-                    if !isInside { found.append((offset, pattern)) }
-                }
-            }
-            return found
-        } ?? []
+    static func matches(
+        of patterns: [Pattern], inFileAt path: String, hits: [Int]? = nil
+    ) throws -> [(offset: Int, pattern: Pattern)] {
+        try withMappedFile(at: path) { matches(of: patterns, in: $0, hits: hits) } ?? []
     }
 
-    /// Replaces the packed paths in one file. Returns the number of replacements.
+    /// Where the patterns occur in `bytes`. With `hits`, in increasing order, only those places
+    /// are looked at; they must include every place where the bytes a pattern is searched by
+    /// begin, as `hits(of:in:)` records them.
+    static func matches(
+        of patterns: [Pattern], in bytes: UnsafeRawBufferPointer, hits: [Int]? = nil
+    ) -> [(offset: Int, pattern: Pattern)] {
+        guard let base = bytes.baseAddress else { return [] }
+        var found: [(offset: Int, pattern: Pattern)] = []
+        for pattern in patterns where pattern.old.count <= bytes.count {
+            let whole = pattern.whole
+            let needle = Array(pattern.old[whole])
+            let last = pattern.old.count - 1
+            func visit(_ hit: Int) {
+                let offset = hit - whole.lowerBound
+                guard offset >= 0, offset + pattern.old.count <= bytes.count,
+                    bytes[offset] & pattern.mask[0] == pattern.old[0],
+                    bytes[offset + last] & pattern.mask[last] == pattern.old[last],
+                    !pattern.namesSibling(in: bytes, at: offset)
+                else { return }
+                // The longer paths were looked for first: a path inside one of them is part of it.
+                let start = offset * 8 + pattern.shift
+                let isInside = found.contains { other in
+                    let otherStart = other.offset * 8 + other.pattern.shift
+                    return start < otherStart + other.pattern.bitCount && otherStart < start + pattern.bitCount
+                }
+                if !isInside { found.append((offset, pattern)) }
+            }
+            if let hits {
+                for hit in hits
+                where hit + needle.count <= bytes.count && memcmp(base + hit, needle, needle.count) == 0 {
+                    visit(hit)
+                }
+                continue
+            }
+            var position = 0
+            while position <= bytes.count - needle.count,
+                let hit = memmem(base + position, bytes.count - position, needle, needle.count)
+            {
+                position = base.distance(to: hit) + 1
+                visit(base.distance(to: hit))
+            }
+        }
+        return found
+    }
+
+    /// Every place in `bytes` where one of `needles` begins, in increasing order.
+    static func hits(of needles: [[UInt8]], in bytes: UnsafeRawBufferPointer) -> [Int] {
+        guard let base = bytes.baseAddress else { return [] }
+        var found: [Int] = []
+        for needle in needles where !needle.isEmpty {
+            var position = 0
+            while position <= bytes.count - needle.count,
+                let hit = memmem(base + position, bytes.count - position, needle, needle.count)
+            {
+                found.append(base.distance(to: hit))
+                position = base.distance(to: hit) + 1
+            }
+        }
+        return Array(Set(found)).sorted()
+    }
+
+    /// Replaces the packed paths in one file. Returns the number of replacements. `hits` is as
+    /// for `matches(of:in:hits:)`.
     @discardableResult
-    static func patch(fileAt path: String, patterns: [Pattern]) throws -> Int {
-        let found = try matches(of: patterns, inFileAt: path)
+    static func patch(fileAt path: String, patterns: [Pattern], hits: [Int]? = nil) throws -> Int {
+        let found = try matches(of: patterns, inFileAt: path, hits: hits)
         guard !found.isEmpty else { return 0 }
         try FilePatcher.rewriting(fileAt: path) { descriptor in
             for (offset, pattern) in found {

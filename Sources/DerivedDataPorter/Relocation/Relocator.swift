@@ -28,11 +28,31 @@ enum Relocator {
         return PathHashes(nodes: nodes, newPath: mapping.replacing(in:))
     }
 
+    /// What `patchTree` leaves for the final check.
+    struct PatchedTree {
+        /// The files in which there was nothing to replace, each with its state at that time.
+        var untouched: [String: FileStamp] = [:]
+        /// The files patched at the places a seed index recorded, each with its state after that.
+        var recorded: [String: RecordedPatch] = [:]
+        /// How many bytes from a recorded place on a replacement can reach.
+        var reach = 0
+    }
+
+    struct RecordedPatch {
+        let stamp: FileStamp
+        let entry: ScanIndex.Entry
+    }
+
     /// Replaces the old paths in every file and symlink below `root`, and the hashes of old paths
     /// in the names of its files.
     ///
     /// Returns the files in which there was nothing to replace, each with its state at that time,
-    /// so that the final check need not read them again.
+    /// so that the final check need not read them again, and those patched at the places `index`
+    /// recorded, so that it need look only there.
+    ///
+    /// With `index`, written for `sourceRoot` of which `root` is a clone, a file that is as it was
+    /// indexed is opened only if the index found something in it, and only the recorded places in
+    /// it are looked at. The others are scanned in full.
     ///
     /// `renewingSignedCode` is for a folder that is not a fresh clone: its programs and libraries
     /// may have been run, and then they are replaced by patched clones instead of written to.
@@ -43,14 +63,19 @@ enum Relocator {
     static func patchTree(
         at root: String, mapping: PathMapping, tally: Tally, renewingSignedCode: Bool = false,
         index: ScanIndex? = nil, sourceRoot: String? = nil, listing: TreeListing? = nil, monitor: Monitor = .none
-    ) -> [String: FileStamp] {
+    ) -> PatchedTree {
         let listing = listing ?? TreeListing(root: root)
         let files = listing.files
         let hashes = mapping.hashes
         let patterns = mapping.bytePatterns
-        let scanIndex = index.flatMap { $0.supports(patterns + hashes.patterns) ? $0 : nil }
         let packed = PackedStrings.patterns(for: mapping.pairs.filter { $0.old != $0.new })
+        let scanIndex = index.flatMap { $0.supports(patterns + hashes.patterns) ? $0 : nil }
+        let job = FileJob(
+            patterns: patterns, hashes: hashes, packed: packed,
+            packedHitsHold: scanIndex?.supports(packed: packed) == true, renewingSignedCode: renewingSignedCode,
+            tally: tally)
         let stamps = Slots<FileStamp>(count: files.count)
+        let recorded = Slots<RecordedPatch>(count: files.count)
         let counter = Monitor.Counter("files", total: files.count, monitor: monitor)
         let renames = Slots<String>(count: files.count)
         ScanPool.perform(iterations: files.count) { index in
@@ -58,15 +83,10 @@ enum Relocator {
             defer { counter.advance() }
             do {
                 var file = files[index]
-                let name = (file as NSString).lastPathComponent
-                let newName = hashes.replacing(inName: name)
-                if newName != name {
-                    let renamed = (file as NSString).deletingLastPathComponent + "/" + newName
-                    if rename(file, renamed) == 0 {
-                        file = renamed
-                        renames.set(index, renamed)
-                        tally.add("renamedFiles")
-                    }
+                if let renamed = renamingHashes(of: file, hashes: hashes) {
+                    file = renamed
+                    renames.set(index, renamed)
+                    tally.add("renamedFiles")
                 }
                 // A database's sidecar files are folded into it when it is patched, never patched as bytes.
                 if let sidecar = ["-wal", "-shm", "-journal"].first(where: file.hasSuffix),
@@ -74,38 +94,13 @@ enum Relocator {
                 {
                     return
                 }
-                let kind = Kind(of: file)
-                // A profile finds the counters of a function by a hash of its name, and a name can
-                // hold a path: with another path in it the counters are lost.
-                if kind == .profile {
-                    tally.add("profiles")
-                    return
+                let known = sourceRoot.flatMap {
+                    scanIndex?.entry(for: files[index], clonedAs: file, root: root, sourceRoot: $0)
                 }
-                let isDatabase = kind == .database
-                let skipScan =
-                    !isDatabase
-                    && scanIndex?.canSkip(
-                        file: file, root: root, sourceRoot: sourceRoot) == true
-                if skipScan { tally.add("indexedFiles") }
-                var replaced =
-                    isDatabase
-                    ? try SQLitePatcher.patch(databaseAt: file, patterns: patterns, hashes: hashes)
-                    : skipScan
-                        ? 0
-                        : try FilePatcher.patch(
-                            fileAt: file, patterns: patterns, hashes: hashes, tally: tally,
-                            renewingSignedCode: renewingSignedCode)
-                if !isDatabase, PackedStrings.mayOccur(in: file) {
-                    let repacked = try PackedStrings.patch(fileAt: file, patterns: packed)
-                    tally.add("packedReplacements", repacked)
-                    replaced += repacked
-                }
-                if isDatabase { tally.add("databases") }
-                if replaced > 0 {
-                    tally.add("patchedFiles")
-                    tally.add("replacements", replaced)
-                } else if !isDatabase, file == files[index], let stamp = FileStamp(path: file) {
-                    stamps.set(index, stamp)
+                switch try job.patch(file, known: known) {
+                case .untouched(let stamp): if file == files[index] { stamps.set(index, stamp) }
+                case .recorded(let patch): recorded.set(index, patch)
+                case .done: break
                 }
             } catch {
                 tally.note("\(error)")
@@ -116,22 +111,96 @@ enum Relocator {
             if isPatched { tally.add("patchedSymlinks") }
         }
         tally.add("scannedFiles", files.count)
+        let renameList = renames.all
         var renamed: [String: String] = [:]
-        for (file, name) in zip(files, renames.all) {
+        for (file, name) in zip(files, renameList) {
             if let name { renamed[file] = name }
         }
         if !renamed.isEmpty { listing.update(renamedFiles: renamed) }
-        var untouched: [String: FileStamp] = [:]
-        untouched.reserveCapacity(files.count)
+        var result = PatchedTree()
+        result.untouched.reserveCapacity(files.count)
         for (file, stamp) in zip(files, stamps.all) {
-            if let stamp { untouched[file] = stamp }
+            if let stamp { result.untouched[file] = stamp }
         }
-        return untouched
+        // Under the name the file has now, which is the one the listing has.
+        for ((file, patch), name) in zip(zip(files, recorded.all), renameList) {
+            if let patch { result.recorded[name ?? file] = patch }
+        }
+        result.reach = (patterns.map(\.new.count) + hashes.patterns.map(\.new.count)).max() ?? 0
+        return result
+    }
+
+    /// How one file is patched, for `patchTree`.
+    private struct FileJob {
+        enum Outcome {
+            /// Nothing to replace, with the file's state then.
+            case untouched(FileStamp)
+            /// Patched at the places a seed index recorded, which the final check looks at.
+            case recorded(RecordedPatch)
+            case done
+        }
+
+        let patterns: [BytePattern]
+        let hashes: PathHashes
+        let packed: [PackedStrings.Pattern]
+        /// Whether the seed index recorded what `packed` are searched by.
+        let packedHitsHold: Bool
+        let renewingSignedCode: Bool
+        let tally: Tally
+
+        /// `known` is the seed index's record of the file, and the file's state, if it is as indexed.
+        func patch(_ file: String, known: (ScanIndex.Entry, FileStamp)?) throws -> Outcome {
+            let entry = known?.0
+            let kind = entry?.kind ?? Kind(of: file)
+            // A profile finds the counters of a function by a hash of its name, and a name can
+            // hold a path: with another path in it the counters are lost.
+            if kind == .profile {
+                tally.add("profiles")
+                return .done
+            }
+            if let (entry, stamp) = known, entry.holdsNothing(at: file, packedHitsHold: packedHitsHold) {
+                tally.add("indexedFiles")
+                return .untouched(stamp)
+            }
+            let isDatabase = kind == .database
+            if !isDatabase, entry != nil { tally.add("recordedFiles") }
+            var replaced =
+                isDatabase
+                ? try SQLitePatcher.patch(databaseAt: file, patterns: patterns, hashes: hashes)
+                : try FilePatcher.patch(
+                    fileAt: file, patterns: patterns, hashes: hashes, tally: tally,
+                    renewingSignedCode: renewingSignedCode, recorded: entry)
+            if !isDatabase, PackedStrings.mayOccur(in: file) {
+                let hits = packedHitsHold ? entry?.packedHits : nil
+                let repacked = try PackedStrings.patch(fileAt: file, patterns: packed, hits: hits)
+                tally.add("packedReplacements", repacked)
+                replaced += repacked
+            }
+            if isDatabase { tally.add("databases") }
+            if replaced > 0 {
+                tally.add("patchedFiles")
+                tally.add("replacements", replaced)
+            }
+            guard !isDatabase else { return .done }
+            guard replaced > 0 else { return FileStamp(path: file).map { .untouched($0) } ?? .done }
+            // Coverage data is written again elsewhere in the file than at the recorded places.
+            guard let entry, !entry.hasCoverageData, let stamp = FileStamp(path: file) else { return .done }
+            return .recorded(RecordedPatch(stamp: stamp, entry: entry))
+        }
+    }
+
+    /// Gives a file the name with the new path hashes in it; returns that path if it did.
+    private static func renamingHashes(of file: String, hashes: PathHashes) -> String? {
+        let name = (file as NSString).lastPathComponent
+        let newName = hashes.replacing(inName: name)
+        guard newName != name else { return nil }
+        let renamed = (file as NSString).deletingLastPathComponent + "/" + newName
+        return rename(file, renamed) == 0 ? renamed : nil
     }
 
     /// What a file is, as far as its first bytes tell and the way it is patched depends on it.
-    private enum Kind {
-        case database, profile, other
+    enum Kind: UInt8, Sendable {
+        case other, database, profile
 
         init(of file: String) {
             self = .other
@@ -155,9 +224,16 @@ enum Relocator {
     /// leaves as it is, is listed only if `includesProfiles` is set. `listing` lists `root` as it
     /// is now; without it the tree is walked. Once `monitor` is cancelled, the files not yet begun
     /// are not read.
+    ///
+    /// A file from `recorded` that is still as `patchTree` left it is looked at only around the
+    /// places the seed index recorded, and around the replacements written there, which reach
+    /// `reach` bytes. Pass those only if each of `patterns` begins with a recorded pattern, so
+    /// that it cannot occur anywhere else; and pass `packedHitsHold` only if the index recorded
+    /// what each of `packed` is searched by.
     static func leftovers(
         at root: String, patterns: [BytePattern], packed: [PackedStrings.Pattern] = [],
-        untouched: [String: FileStamp] = [:], includesProfiles: Bool = true, scanTally: Tally? = nil,
+        untouched: [String: FileStamp] = [:], recorded: [String: RecordedPatch] = [:], reach: Int = 0,
+        packedHitsHold: Bool = false, includesProfiles: Bool = true, scanTally: Tally? = nil,
         listing: TreeListing? = nil, monitor: Monitor = .none
     ) -> [String] {
         let files = (listing ?? TreeListing(root: root)).files
@@ -168,6 +244,17 @@ enum Relocator {
             defer { counter.advance() }
             let file = files[index]
             if let stamp = untouched[file], stamp == FileStamp(path: file) { return }
+            if let patch = recorded[file], patch.stamp == FileStamp(path: file) {
+                let found = try? withMappedFile(at: file) { bytes in
+                    FilePatcher.contains(patterns, near: patch.entry.candidates, reach: reach, in: bytes)
+                        || PackedStrings.mayOccur(in: file)
+                            && !PackedStrings.matches(
+                                of: packed, in: bytes, hits: packedHitsHold ? patch.entry.packedHits : nil
+                            ).isEmpty
+                }
+                if found == true { tally.note(file) }
+                return
+            }
             if !includesProfiles, CoverageData.isProfile(fileAt: file) { return }
             if let found = try? FilePatcher.matches(of: patterns, inFileAt: file, tally: scanTally), !found.isEmpty {
                 tally.note(file)

@@ -1,0 +1,152 @@
+#!/bin/zsh
+# usage: benchmark-relocation.sh --worktree <A> --scratch <A's scratch> --work <empty folder>
+#                                [--porter <ddporter>]... [--runs <n>] [--build] [--keep]
+#
+# Benchmarks `ddporter relocate` on a copy of a real seed. The seed (a worktree and its SwiftPM
+# scratch folder) is only read: it must be idle while the script runs. Everything else happens
+# below --work, which is removed at the end unless --keep is given.
+#
+# 1. The worktree is cloned (cp -c) to a path below --work of the same length and depth, and the
+#    scratch is relocated there with the first --porter, so that the copy is a seed of its own.
+# 2. For each --porter (pass a build from before a change and one from after it, both
+#    `swift build -c release`) and each run: the copy is relocated to a second set of
+#    equal-length paths without an index, then the index is prepared, then relocated with it.
+#    Each relocation runs under /usr/bin/time -l, into a fresh destination.
+# 3. With --build, `swift build` runs in each destination afterwards and its compiled files are
+#    counted: a relocation that keeps the build incremental compiles few or none.
+#
+# Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
+# Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
+# patched and indexed files, and the compiled files of the following build.
+set -euo pipefail
+zmodload zsh/datetime
+
+porters=()
+runs=1
+build=0
+keep=0
+while (( $# )); do
+    case $1 in
+        --worktree) worktree=${2:A}; shift 2 ;;
+        --scratch) scratch=${2:A}; shift 2 ;;
+        --work) work=${2:A}; shift 2 ;;
+        --porter) porters+=(${2:A}); shift 2 ;;
+        --runs) runs=$2; shift 2 ;;
+        --build) build=1; shift ;;
+        --keep) keep=1; shift ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+: ${worktree:?--worktree is required} ${scratch:?--scratch is required} ${work:?--work is required}
+(( ${#porters} )) || porters=("$(dirname "$0")/../.build/release/ddporter")
+for porter in $porters; do [[ -x $porter ]] || { echo "not executable: $porter" >&2; exit 2; }; done
+[[ -e $work ]] && [[ -n "$(ls -A "$work")" ]] && { echo "$work must be empty" >&2; exit 2; }
+mkdir -p "$work"
+(( keep )) || trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
+
+# A path below $work as long and as deep as $1, ending in the same name, the folders between
+# filled with the letter $2. Paths are replaced inside binary files, so lengths must match, and
+# JSON writes each "/" as "\/", so depths must match as well.
+equal_path() {
+    local original=$1 letter=$2 name=${1:t}
+    local depth=${#${(s:/:)original}} base_depth=${#${(s:/:)work}}
+    local between=$(( depth - base_depth - 1 ))
+    local room=$(( ${#original} - ${#work} - ${#name} - between - 1 ))
+    if (( between < 1 || room < between )); then
+        echo "cannot place $original below $work at equal length and depth; use a shorter --work" >&2
+        exit 2
+    fi
+    local result=$work i
+    for (( i = 1; i <= between; i++ )); do
+        local size=$(( room / between + (i <= room % between ? 1 : 0) ))
+        result+=/$(printf "%$(( size - 1 ))s" "" | tr " " x)$letter
+    done
+    echo "$result/$name"
+}
+
+# A worktree's .git file, and a submodule's, names metadata outside the checkout: a relocation
+# refreshes git's index there. Copies drop them so that nothing of the seed's repository is written.
+copy_checkout() {
+    if (( inside )); then
+        rsync -a --exclude "/${scratch#$worktree/}" "$1/" "$2/"
+    else
+        cp -cR "$1" "$2"
+    fi
+    find "$2" -name .git -type f -delete
+}
+
+inside=0
+[[ $scratch == $worktree/* ]] && inside=1
+place() {  # worktree and scratch paths for slot letter $1
+    local tree=$(equal_path "$worktree" "$1")
+    if (( inside )); then
+        echo "$tree" "$tree${scratch#$worktree}"
+    else
+        echo "$tree" "$(equal_path "$scratch" "$1")"
+    fi
+}
+
+seed=($(place s))
+echo "== seed copy: ${seed[1]}"
+mkdir -p "${seed[1]:h}"
+# Only the checkout is copied; a scratch inside it comes from the relocation.
+copy_checkout "$worktree" "${seed[1]}"
+mkdir -p "${seed[2]:h}"
+${porters[1]} relocate --from-worktree "$worktree" --to-worktree "${seed[1]}" \
+    --from-scratch-path "$scratch" --to-scratch-path "${seed[2]}" > "$work/seed.log"
+grep -E '^(total|leftovers)' "$work/seed.log"
+
+results=()
+for (( number = 1; number <= ${#porters}; number++ )); do
+    porter=${porters[number]}
+    # Builds are usually all named ddporter: the position keeps their indexes and logs apart.
+    label=$number-${porter:t}
+    for (( run = 1; run <= runs; run++ )); do
+        for mode in none index; do
+            dest=($(place d))
+            chmod -R u+w "${dest[1]}" 2>/dev/null || true
+            rm -rf "${dest[1]}" "${dest[2]}"
+            mkdir -p "${dest[1]:h}"
+            copy_checkout "${seed[1]}" "${dest[1]}"
+            mkdir -p "${dest[2]:h}"
+            arguments=(--from-worktree "${seed[1]}" --to-worktree "${dest[1]}"
+                --from-scratch-path "${seed[2]}" --to-scratch-path "${dest[2]}")
+            index="$work/$label.index"
+            if [[ $mode == index && ! -e $index ]]; then
+                started=$EPOCHREALTIME
+                $porter relocate $arguments --scan-index "$index" --prepare-index-only
+                printf "index for %s prepared in %.1f s\n" "$label" $(( EPOCHREALTIME - started ))
+            fi
+            [[ $mode == index ]] && arguments+=(--scan-index "$index")
+            log="$work/$label-$mode-$run.log"
+            /usr/bin/time -l $porter relocate $arguments > "$log" 2> "$log.time"
+            compiled=-
+            if (( build )); then
+                compiled=$(cd "${dest[1]}" && swift build --scratch-path "${dest[2]}" 2>&1 \
+                    | grep -cE '^\[[0-9]+/[0-9]+\] Compiling' || true)
+            fi
+            wall=$(awk '/ real /{print $1}' "$log.time")
+            rss=$(awk '/maximum resident set size/{printf "%.2f", $1 / 1073741824}' "$log.time")
+            leftovers=$(awk '/^leftovers/{print $2}' "$log")
+            timing=$(sed -n 's/^timing *//p' "$log")
+            scan=$(sed -n 's/^scan: //p' "$log")
+            results+=("$label|$mode|$run|$wall|$rss|$leftovers|$compiled|$scan|$timing")
+        done
+    done
+done
+
+echo
+for (( number = 1; number <= ${#porters}; number++ )); do echo "$number-${porters[number]:t}: ${porters[number]}"; done
+echo
+echo "| ddporter | index | run | wall s | peak RSS GB | leftovers | compiled after | scan |"
+echo "|---|---|---|---:|---:|---:|---:|---|"
+for line in $results; do
+    fields=("${(@s:|:)line}")
+    echo "| ${fields[1]} | ${fields[2]} | ${fields[3]} | ${fields[4]} | ${fields[5]} | ${fields[6]} | ${fields[7]} | ${fields[8]} |"
+done
+echo
+echo "Phases (ms):"
+for line in $results; do
+    fields=("${(@s:|:)line}")
+    echo "  ${fields[1]} ${fields[2]} #${fields[3]}: ${fields[9]}"
+done
