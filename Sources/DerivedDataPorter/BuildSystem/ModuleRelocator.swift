@@ -62,7 +62,12 @@ enum ModuleRelocator {
     ///     `.swiftpm/xcode` of a package that Xcode built, is made for the compiler to start in
     ///     and removed again.
     ///   - oldPath: Where a file of the new location was when the folder was built.
-    static func relocate(buildData: [String], root: String, oldPath: @Sendable (String) -> String) -> Outcome {
+    ///   - isCancelled: Asked before each compiler run and between the parts. Once it is true, no
+    ///     further compiler runs, no module is placed and the outcome is incomplete.
+    static func relocate(
+        buildData: [String], root: String, oldPath: @Sendable (String) -> String,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) -> Outcome {
         var outcome = Outcome()
         func skip(_ reason: String, _ target: Target) { outcome.skipped[reason, default: []].append(target.name) }
         var partStart = Date()
@@ -112,6 +117,7 @@ enum ModuleRelocator {
 
         let planned = Slots<Planned>(count: items.count)
         DispatchQueue.concurrentPerform(iterations: items.count) { index in
+            guard !isCancelled() else { return }
             let item = items[index]
             planned.set(
                 index,
@@ -132,6 +138,7 @@ enum ModuleRelocator {
         }
         let plans = collected
         finish("planning")
+        guard !isCancelled() else { return outcome }
 
         // 2. The precompiled modules under their new names. Each stays one file, and its old name
         // becomes a link to it: other precompiled modules and the debug information of every object
@@ -149,6 +156,7 @@ enum ModuleRelocator {
         // 3. The modules, emitted while every module they import is still the one of the old build.
         let emitted = Slots<Emitted>(count: plans.count)
         DispatchQueue.concurrentPerform(iterations: plans.count) { index in
+            guard !isCancelled() else { return }
             let (build, plan) = plans[index]
             guard !plan.renames.contains(where: { missing.contains($0.new) }) else {
                 emitted.set(index, .failed("precompiled module missing", nil))
@@ -171,6 +179,7 @@ enum ModuleRelocator {
             emitted.set(index, result)
         }
         finish("emitting")
+        guard !isCancelled() else { return outcome }
 
         // 4. Each module in place of the old one and of its copies, with the size llbuild remembers.
         let candidates = moduleFiles(below: root)

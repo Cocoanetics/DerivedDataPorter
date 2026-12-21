@@ -405,4 +405,59 @@ struct RelocationTests {
             #expect(report.recomputedSignatures == 7)
         }
     }
+
+    @Test("The caller hears each step and how many of its files are done")
+    func reportsProgress() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            let heard = Heard()
+            let report = try world.relocation().run(progress: { heard.append($0, $1, $2) })
+            #expect(report.isComplete)
+            let steps = heard.all.map(\.step)
+            for step in ["clone", "files", "source times", "signatures", "modules", "index", "leftovers"] {
+                #expect(steps.contains(step))
+            }
+            #expect(steps.firstIndex(of: "clone")! < steps.firstIndex(of: "files")!)
+            #expect(steps.firstIndex(of: "files")! < steps.firstIndex(of: "leftovers")!)
+            let files = heard.all.filter { $0.step == "files" }
+            #expect(files.first?.completed == 0)
+            #expect(files.last.map { $0.completed == $0.total && $0.completed > 0 } == true)
+        }
+    }
+
+    @Test("A cancelled relocation stops before the files it has not begun and throws")
+    func cancels() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            let heard = Heard()
+            // Cancelled as the files are about to be patched, after the clone.
+            #expect(throws: CancellationError.self) {
+                try world.relocation().run(
+                    isCancelled: { heard.all.contains { $0.step == "files" } },
+                    progress: { heard.append($0, $1, $2) })
+            }
+            #expect(!heard.all.contains { $0.step == "leftovers" })
+            // The clone is there for the caller to remove, and none of its files was patched.
+            #expect(try contents(of: world.newBuild + "/notes.txt") == bytes(world.notes(world.old)))
+
+            // Cancelled before it begins, nothing is cloned.
+            try FileManager.default.removeItem(atPath: world.newBuild)
+            #expect(throws: CancellationError.self) { try world.relocation().run(isCancelled: { true }) }
+            #expect(!exists(world.newBuild))
+        }
+    }
+}
+
+/// What a relocation told its caller, from whichever thread it did.
+private final class Heard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [(step: String, completed: Int, total: Int?)] = []
+
+    func append(_ step: String, _ completed: Int, _ total: Int?) {
+        lock.withLock { calls.append((step, completed, total)) }
+    }
+
+    var all: [(step: String, completed: Int, total: Int?)] { lock.withLock { calls } }
 }

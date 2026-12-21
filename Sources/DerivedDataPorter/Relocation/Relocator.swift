@@ -36,10 +36,12 @@ enum Relocator {
     ///
     /// `renewingSignedCode` is for a folder that is not a fresh clone: its programs and libraries
     /// may have been run, and then they are replaced by patched clones instead of written to.
+    ///
+    /// Once `monitor` is cancelled, the files not yet begun are left as they are.
     @discardableResult
     static func patchTree(
         at root: String, mapping: PathMapping, tally: Tally, renewingSignedCode: Bool = false,
-        index: ScanIndex? = nil, sourceRoot: String? = nil
+        index: ScanIndex? = nil, sourceRoot: String? = nil, monitor: Monitor = .none
     ) -> [String: FileStamp] {
         let listing = TreeListing(root: root)
         let files = listing.files
@@ -48,7 +50,10 @@ enum Relocator {
         let scanIndex = index.flatMap { $0.supports(patterns + hashes.patterns) ? $0 : nil }
         let packed = PackedStrings.patterns(for: mapping.pairs.filter { $0.old != $0.new })
         let stamps = Slots<FileStamp>(count: files.count)
+        let counter = Monitor.Counter("files", total: files.count, monitor: monitor)
         ScanPool.perform(iterations: files.count) { index in
+            guard !monitor.isCancelled() else { return }
+            defer { counter.advance() }
             do {
                 var file = files[index]
                 let name = (file as NSString).lastPathComponent
@@ -103,7 +108,7 @@ enum Relocator {
                 tally.note("\(error)")
             }
         }
-        for link in listing.symlinks {
+        for link in listing.symlinks where !monitor.isCancelled() {
             let isPatched = (try? FilePatcher.patch(symlinkAt: link, mapping: mapping)) == true
             if isPatched { tally.add("patchedSymlinks") }
         }
@@ -139,14 +144,19 @@ enum Relocator {
     ///
     /// A file from `untouched` is not read if it still is as `patchTree` saw it: the patterns that
     /// were not found in it then include the ones looked for here. A profile, which `patchTree`
-    /// leaves as it is, is listed only if `includesProfiles` is set.
+    /// leaves as it is, is listed only if `includesProfiles` is set. Once `monitor` is cancelled,
+    /// the files not yet begun are not read.
     static func leftovers(
         at root: String, patterns: [BytePattern], packed: [PackedStrings.Pattern] = [],
-        untouched: [String: FileStamp] = [:], includesProfiles: Bool = true, scanTally: Tally? = nil
+        untouched: [String: FileStamp] = [:], includesProfiles: Bool = true, scanTally: Tally? = nil,
+        monitor: Monitor = .none
     ) -> [String] {
         let files = TreeListing(root: root).files
         let tally = Tally()
+        let counter = Monitor.Counter("leftovers", total: files.count, monitor: monitor)
         ScanPool.perform(iterations: files.count) { index in
+            guard !monitor.isCancelled() else { return }
+            defer { counter.advance() }
             let file = files[index]
             if let stamp = untouched[file], stamp == FileStamp(path: file) { return }
             if !includesProfiles, CoverageData.isProfile(fileAt: file) { return }
@@ -186,10 +196,16 @@ enum Relocator {
 
     /// Gives every file in the new worktree that is byte-identical to its counterpart in the old
     /// worktree the old modification time, so build records keyed on mtime still match.
-    static func syncSourceTimes(from oldRoot: String, to newRoot: String, tally: Tally) {
+    ///
+    /// Once `monitor` is cancelled, the files not yet begun, the directories and git's index are
+    /// left as they are.
+    static func syncSourceTimes(from oldRoot: String, to newRoot: String, tally: Tally, monitor: Monitor = .none) {
         let listing = TreeListing(root: newRoot, skipping: [".git", ".build", "DerivedData", ".worktrees"])
         let files = listing.files
+        let counter = Monitor.Counter("source times", total: files.count, monitor: monitor)
         ScanPool.perform(iterations: files.count) { index in
+            guard !monitor.isCancelled() else { return }
+            defer { counter.advance() }
             let newPath = files[index]
             // A worktree's `.git` is a file pointing at its own metadata.
             guard !newPath.hasSuffix("/.git") else { return }
@@ -213,13 +229,14 @@ enum Relocator {
         }
         // Directory listings are part of some build signatures too; deepest first so that
         // touching a child never disturbs a parent that was already set.
-        for directory in listing.directories.sorted(by: { $0.count > $1.count }) {
+        for directory in listing.directories.sorted(by: { $0.count > $1.count }) where !monitor.isCancelled() {
             let oldPath = oldRoot + directory.dropFirst(newRoot.count)
             var oldInfo = stat(), newInfo = stat()
             guard lstat(oldPath, &oldInfo) == 0, lstat(directory, &newInfo) == 0 else { continue }
             var times = [newInfo.st_atimespec, oldInfo.st_mtimespec]
             utimensat(AT_FDCWD, directory, &times, 0)
         }
+        guard !monitor.isCancelled() else { return }
         // The worktree itself and every submodule in it has an index of its own.
         let checkouts = Set([newRoot] + files.filter { $0.hasSuffix("/.git") }.map { String($0.dropLast(5)) })
         for checkout in checkouts.sorted() where refreshGitIndex(of: checkout) { tally.add("gitIndexesRefreshed") }
