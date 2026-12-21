@@ -334,7 +334,8 @@ struct PathMapping: Sendable {
         var result: [Pair] = []
         while let oldLast = old.popLast(), let newLast = new.popLast(), oldLast == newLast, old != new {
             let pair = Pair(old: "/" + old.joined(separator: "/"), new: "/" + new.joined(separator: "/"))
-            guard pair.old.utf8.count == pair.new.utf8.count else { break }
+            // As many folders deep, or the spelling JSON writes, "\/" for "/", has another length.
+            guard pair.old.utf8.count == pair.new.utf8.count, old.count == new.count else { break }
             result.append(pair)
         }
         return result
@@ -389,13 +390,30 @@ struct PathMapping: Sendable {
                       \(pair.new) (\(pair.new.utf8.count))
                     """)
             }
-            patterns.append(
-                BytePattern(old: Array(pair.old.utf8), new: Array(pair.new.utf8), siblings: pair.siblings))
             // JSONEncoder writes "/" as "\/", so the same path also occurs in that spelling.
             let escapedOld = pair.old.replacingOccurrences(of: "/", with: "\\/")
             let escapedNew = pair.new.replacingOccurrences(of: "/", with: "\\/")
+            guard escapedOld.utf8.count == escapedNew.utf8.count else {
+                throw PorterError(
+                    """
+                    Paths must have as many "/" as each other, because JSON writes them as "\\/" and the \
+                    longer spelling cannot be patched inside binary files:
+                      \(pair.old) (\(pair.old.utf8.filter { $0 == UInt8(ascii: "/") }.count))
+                      \(pair.new) (\(pair.new.utf8.filter { $0 == UInt8(ascii: "/") }.count))
+                    """)
+            }
+            patterns.append(
+                BytePattern(old: Array(pair.old.utf8), new: Array(pair.new.utf8), siblings: pair.siblings))
             patterns.append(
                 BytePattern(old: Array(escapedOld.utf8), new: Array(escapedNew.utf8), siblings: pair.siblings))
+        }
+        if let pattern = patterns.first(where: { $0.old.count != $0.new.count }) {
+            throw PorterError(
+                """
+                Replacements must have the same length in bytes, because they are patched inside binary files:
+                  \(String(decoding: pattern.old, as: UTF8.self)) (\(pattern.old.count))
+                  \(String(decoding: pattern.new, as: UTF8.self)) (\(pattern.new.count))
+                """)
         }
         // After the others: a spelling that the patterns so far already turn into the new one,
         // as a distinctive folder name does, needs no search of its own.
