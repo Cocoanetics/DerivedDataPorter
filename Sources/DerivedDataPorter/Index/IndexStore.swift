@@ -105,7 +105,8 @@ enum IndexStoreRelocator {
 
         // A unit is named after a hash of its output path. Xcode passes a path relative to the build
         // directory, so its units keep their names; sourcekit-lsp passes an absolute one.
-        let units: [(directory: String, name: String)] = listing.directories.filter { ($0 as NSString).lastPathComponent == "units" }.flatMap { directory in
+        let stores = listing.directories.filter { ($0 as NSString).lastPathComponent == "units" }
+        let units: [(directory: String, name: String)] = stores.flatMap { directory in
             ((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []).map { (directory, $0) }
         }
         // Reading the units and hashing their paths is what takes the time, and it changes nothing:

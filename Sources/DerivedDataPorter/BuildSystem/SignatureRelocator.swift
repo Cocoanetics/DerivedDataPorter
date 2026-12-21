@@ -70,7 +70,8 @@ enum SignatureRelocator {
             ScanPool.perform(iterations: nodes.count) { index in
                 let (key, actual) = nodes[index]
                 let name = String(key.dropFirst())
-                if actual == old.nodeSignature(mapping.reversing(in: name)) { renewed.set(index, new.nodeSignature(name)) }
+                guard actual == old.nodeSignature(mapping.reversing(in: name)) else { return }
+                renewed.set(index, new.nodeSignature(name))
             }
             for (node, signature) in zip(nodes, renewed.all) where signature != nil { updates[node.key] = signature }
         }
