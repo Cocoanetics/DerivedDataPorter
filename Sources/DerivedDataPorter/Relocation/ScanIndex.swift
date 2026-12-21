@@ -152,11 +152,11 @@ extension ScanIndex {
         var sets: [Set<Data>] = []
         for _ in 0..<2 {
             var set: Set<Data> = []
-            for _ in 0..<(try reader.varint()) { set.insert(Data(try reader.take(try reader.varint()))) }
+            for _ in 0..<(try reader.count()) { set.insert(Data(try reader.take(try reader.varint()))) }
             sets.append(set)
         }
         var files: [String: Entry] = [:]
-        let count = try reader.varint()
+        let count = try reader.count()
         files.reserveCapacity(count)
         for _ in 0..<count {
             let path = String(decoding: try reader.take(try reader.varint()), as: UTF8.self)
@@ -168,12 +168,15 @@ extension ScanIndex {
             var lists: [[Int]] = []
             for _ in 0..<2 {
                 var offsets: [Int] = []
-                let count = try reader.varint()
+                let count = try reader.count()
                 offsets.reserveCapacity(count)
                 var previous = 0
                 for _ in 0..<count {
-                    previous += try reader.varint()
-                    offsets.append(previous)
+                    let (offset, overflow) = previous.addingReportingOverflow(try reader.varint())
+                    // An offset lies inside the file: later arithmetic on it cannot overflow.
+                    guard !overflow, offset < stamp.size else { throw PorterError("Offset outside its file") }
+                    previous = offset
+                    offsets.append(offset)
                 }
                 lists.append(offsets)
             }
@@ -198,6 +201,14 @@ extension ScanIndex {
             try take(count).reversed().reduce(0) { $0 << 8 | UInt64($1) }
         }
 
+        /// A number of things that follow, each taking at least a byte: no more than the bytes left.
+        mutating func count() throws -> Int {
+            let count = try varint()
+            guard count <= bytes.count - position else { throw PorterError("Truncated scan index") }
+            return count
+        }
+
+        /// Never negative: at most 63 bits are read.
         mutating func varint() throws -> Int {
             var value = 0
             var shift = 0

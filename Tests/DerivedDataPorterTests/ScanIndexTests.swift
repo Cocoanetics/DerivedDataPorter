@@ -227,4 +227,17 @@ struct ScanIndexTests {
             #expect(throws: PorterError.self) { try ScanIndex(data: index.encoded().prefix(20)) }
         }
     }
+
+    @Test("A damaged index is rejected instead of trusted")
+    func damaged() throws {
+        // A header, then a count of patterns far beyond the bytes that follow.
+        let huge = Data(bytes("DDPI") + [2, 0, 0, 0] + [UInt8](repeating: 0xff, count: 8) + [0x7f])
+        #expect(throws: PorterError.self) { try ScanIndex(data: huge) }
+        let stamp = FileStamp(inode: 1, size: 4, modified: 0, changed: 0)
+        let outside = ScanIndex(
+            patterns: [], packed: [], files: ["/file": .init(stamp: stamp, candidates: [1, 10])])
+        #expect(throws: PorterError.self) { try ScanIndex(data: outside.encoded()) }
+        let inside = ScanIndex(patterns: [], packed: [], files: ["/file": .init(stamp: stamp, candidates: [1, 3])])
+        #expect(try ScanIndex(data: inside.encoded()).files == inside.files)
+    }
 }
