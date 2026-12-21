@@ -35,6 +35,14 @@ func contents(of path: String) throws -> [UInt8] { [UInt8](try Data(contentsOf: 
 
 func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
 
+/// Expects a listing that the steps kept up to date to list what a new walk through `root` finds.
+func expectCurrent(_ listing: TreeListing, root: String, sourceLocation: SourceLocation = #_sourceLocation) {
+    let walked = TreeListing(root: root)
+    #expect(listing.files.sorted() == walked.files.sorted(), sourceLocation: sourceLocation)
+    #expect(listing.symlinks.sorted() == walked.symlinks.sorted(), sourceLocation: sourceLocation)
+    #expect(listing.directories.sorted() == walked.directories.sorted(), sourceLocation: sourceLocation)
+}
+
 /// What `lstat` says about a file, as far as the tests compare it.
 struct FileState: Equatable {
     let inode: UInt64

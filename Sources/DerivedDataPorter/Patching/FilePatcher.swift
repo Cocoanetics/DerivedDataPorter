@@ -363,10 +363,13 @@ struct FileStamp: Codable, Equatable, Sendable {
 }
 
 /// Lists everything below a directory, split by kind.
-struct TreeListing {
-    var files: [String] = []
-    var symlinks: [String] = []
-    var directories: [String] = []
+///
+/// A relocation walks its tree once. The steps that rename, add or remove entries take note of it
+/// here, so that the steps after them see the tree as it is without walking it again.
+final class TreeListing {
+    private(set) var files: [String] = []
+    private(set) var symlinks: [String] = []
+    private(set) var directories: [String] = []
 
     init(root: String, skipping skipped: Set<String> = []) {
         guard let stream = fts_open([strdup(root), nil], FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return }
@@ -385,5 +388,32 @@ struct TreeListing {
             default: break
             }
         }
+    }
+
+    /// Takes note of what changed since the tree was listed: files that were renamed, entries of
+    /// any kind that were removed, and what was added. A directory in `removedTrees` takes
+    /// everything below it along. The new name of a file is listed even if its old one was not.
+    func update(
+        renamedFiles renamed: [String: String] = [:], removed: Set<String> = [], removedTrees: [String] = [],
+        addedFiles: [String] = [], addedSymlinks: [String] = []
+    ) {
+        let trees = removedTrees.map { $0 + "/" }
+        func keeps(_ path: String) -> Bool {
+            !removed.contains(path) && !removedTrees.contains(path) && !trees.contains(where: path.hasPrefix)
+        }
+        let linked = Set(addedSymlinks)
+        var kept = files.compactMap { keeps($0) ? renamed[$0] ?? $0 : nil }
+        if !linked.isEmpty { kept.removeAll(where: linked.contains) }
+        kept += addedFiles + renamed.values
+        if !renamed.isEmpty || !addedFiles.isEmpty {
+            // A file renamed in place of another one replaced it.
+            var seen: Set<String> = []
+            seen.reserveCapacity(kept.count)
+            kept = kept.filter { seen.insert($0).inserted }
+        }
+        files = kept
+        let filed = Set(addedFiles).union(renamed.values)
+        symlinks = symlinks.filter { keeps($0) && !filed.contains($0) && !linked.contains($0) } + addedSymlinks
+        if !removed.isEmpty || !removedTrees.isEmpty { directories.removeAll { !keeps($0) } }
     }
 }

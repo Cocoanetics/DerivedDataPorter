@@ -132,14 +132,18 @@ public struct Relocation: Sendable {
         mapping.folderNumbers = renumbered.patterns
         mapping.resizedFolders = renumbered.resized
         if !headers.folders.isEmpty || headers.unexplained > 0 { finish("headers") }
-        let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping)
+        // The one walk through the folder. Each step below that renames, adds or removes something
+        // notes it in the listing, so that the steps after it need not walk the folder again.
+        let listing = TreeListing(root: newDerivedData)
+        finish("listing")
+        let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping, listing: listing)
         finish("caches")
         // What was cloned just now has never run. A folder that was there already may have.
         let index = indexURL.flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONDecoder().decode(ScanIndex.self, from: $0) }
         let untouched = Relocator.patchTree(
             at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
-            index: clones ? index : nil, sourceRoot: oldDerivedData)
+            index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing)
         finish("files")
         if alignsSourceTimes {
             // Before the modules: a module is only emitted again if its sources are as they were built.
@@ -166,14 +170,16 @@ public struct Relocation: Sendable {
         if refreshesModules {
             let mapping = mapping
             report.modules = ModuleRelocator.relocate(
-                buildData: buildData, root: newDerivedData, oldPath: { mapping.reversing(in: $0) })
+                buildData: buildData, root: newDerivedData, oldPath: { mapping.reversing(in: $0) },
+                listing: listing)
             report.stepDurations += report.modules.durations.map { ("modules: " + $0.part, $0.duration) }
             stepStart = Date()
         }
-        report.index = IndexStoreRelocator.relocate(root: newDerivedData, mapping: mapping, outcome: dropped)
+        report.index = IndexStoreRelocator.relocate(
+            root: newDerivedData, mapping: mapping, outcome: dropped, listing: listing)
         finish("index")
         report.restoredDirectoryTimes = Relocator.restoreDirectoryTimes(
-            from: oldDerivedData, to: newDerivedData, mapping: mapping)
+            from: oldDerivedData, to: newDerivedData, mapping: mapping, listing: listing)
         finish("directories")
         report.patchDuration = Date().timeIntervalSince(patchStart)
 
@@ -184,7 +190,7 @@ public struct Relocation: Sendable {
             at: newDerivedData,
             patterns: PathMapping.patterns(finding: moved) + mapping.relativePatterns,
             packed: PackedStrings.patterns(finding: moved), untouched: untouched, includesProfiles: false,
-            scanTally: tally)
+            scanTally: tally, listing: listing)
         finish("leftovers")
         report.tally = tally
         // SDK modules inside the folder get names that hash its path; see Docs/Modules.md.
