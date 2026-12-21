@@ -337,6 +337,9 @@ struct TaskPlan {
     var copyActionHash: [UInt8]?
     /// What the build is for, as the build request says it.
     var purpose = "launch"
+    /// The build folder. If given, the plan has a fifth task, which writes a link file list from
+    /// an attachment that this folder keeps.
+    var buildFolder: String?
 
     private var out: String { checkout + "/.build/out" }
 
@@ -375,17 +378,47 @@ struct TaskPlan {
     /// An action that names no path keeps the hash it has, whatever that is.
     let entitlementsHash = bytes("0123456789abcdef0123456789abcdef")
 
-    var taskStore: [UInt8] {
+    var linkRule: [String] { ["WriteAuxiliaryFile", out + "/Tool.LinkFileList"] }
+    var linkArguments: [String] { ["write-file", out + "/Tool.LinkFileList"] }
+    /// What the link file list holds, a path that moves with the checkout.
+    var linkFileList: [UInt8] { bytes(out + "/main.o\n") }
+    /// Where the build service keeps the contents to write, named by their MD5.
+    var attachment: String? {
+        buildFolder.map {
+            $0 + "/XCBuildData/0123456789abcdef0123456789abcdef.xcbuilddata/attachments/"
+                + text(md5Hex(linkFileList))
+        }
+    }
+    /// The write-file task's own serialization: its output, its attachment, and its hash.
+    private func linkAction(attachment: [UInt8], hash: [UInt8]?) -> [UInt8] {
         Pack.array([
-            packedTask(ruleInfo: copyRule, arguments: copyArguments, action: copyAction(hash: copyHash)),
-            packedTask(
-                ruleInfo: compileRule, arguments: compileArguments, environment: compileEnvironment,
-                additional: compileAdditional),
-            packedTask(
-                ruleInfo: entitlementsRule, arguments: entitlementsArguments, environment: entitlementsEnvironment,
-                action: Pack.array([Pack.string("entitlements"), Pack.array([Pack.string(entitlementsHash)])])),
-            packedTask(ruleInfo: driverRule, arguments: driverArguments),
+            Pack.string(out + "/Tool.LinkFileList"), Pack.string(attachment, width: 1),
+            Pack.array([hash.map { Pack.string($0) } ?? [0xc0]]),
         ])
+    }
+    /// Swift Build hashes the action with the attachment's name in place of its path.
+    var linkHash: [UInt8] { md5Hex(linkAction(attachment: md5Hex(linkFileList), hash: nil)) }
+
+    var taskStore: [UInt8] {
+        let link = attachment.map {
+            [
+                packedTask(
+                    ruleInfo: linkRule, arguments: linkArguments,
+                    action: linkAction(attachment: bytes($0), hash: linkHash))
+            ]
+        }
+        return Pack.array(
+            [
+                packedTask(ruleInfo: copyRule, arguments: copyArguments, action: copyAction(hash: copyHash)),
+                packedTask(
+                    ruleInfo: compileRule, arguments: compileArguments, environment: compileEnvironment,
+                    additional: compileAdditional),
+                packedTask(
+                    ruleInfo: entitlementsRule, arguments: entitlementsArguments,
+                    environment: entitlementsEnvironment,
+                    action: Pack.array([Pack.string("entitlements"), Pack.array([Pack.string(entitlementsHash)])])),
+                packedTask(ruleInfo: driverRule, arguments: driverArguments),
+            ] + (link ?? []))
     }
 
     /// What Swift Build signs the compile task with: its command line without what only shapes
@@ -424,14 +457,20 @@ struct TaskPlan {
                 command(
                     driverRule, tool: "swift-driver-compilation", inputs: [checkout + "/Sources/main.swift"],
                     outputs: [out + "/Tool.swiftmodule"]),
-            ].joined(separator: ",\n") + "\n}}\n"
+            ].joined(separator: ",\n")
+            + (attachment == nil
+                ? ""
+                : ",\n"
+                    + command(
+                        linkRule, tool: "auxiliary-file", inputs: [], outputs: [out + "/Tool.LinkFileList"]))
+            + "\n}}\n"
     }
 
-    /// The rules llbuild keeps for the first three tasks and what they write. `manifest` is the
-    /// plan as it is read from its file.
+    /// The rules llbuild keeps for the first three tasks, the write-file task if there is one,
+    /// and what they write. `manifest` is the plan as it is read from its file.
     func rules(_ manifest: BuildManifest) throws -> [Fixture.Rule] {
         let commands = manifest.commands
-        try #require(commands.count == 4)
+        try #require(commands.count == (attachment == nil ? 4 : 5))
         let copy = TaskSignature.inProcess(
             actionHash: copyHash, arguments: copyArguments.map(bytes), environment: [], additional: [])
         let entitlements = TaskSignature.inProcess(
@@ -451,6 +490,16 @@ struct TaskPlan {
                 value: [0x0a]),
         ]
         for node in [out + "/Tool.h", out + "/main.o", out + "/Tool.xcent", checkout + "/Sources/main.c"] {
+            rules.append(.init(key: bytes("N" + node), signature: manifest.nodeSignature(node), value: [0x08]))
+        }
+        if attachment != nil {
+            let link = TaskSignature.inProcess(
+                actionHash: linkHash, arguments: linkArguments.map(bytes), environment: [], additional: [])
+            rules.append(
+                .init(
+                    key: bytes("C" + commands[4].name),
+                    signature: LLVMHash.combine(commands[4].externalSignature(), link), value: [0x0a]))
+            let node = out + "/Tool.LinkFileList"
             rules.append(.init(key: bytes("N" + node), signature: manifest.nodeSignature(node), value: [0x08]))
         }
         return rules.sorted { $0.key.lexicographicallyPrecedes($1.key) }

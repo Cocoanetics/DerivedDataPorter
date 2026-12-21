@@ -130,6 +130,49 @@ struct TaskStoreTests {
         }
     }
 
+    @Test("A folder relocated before is signed again for the next place as one relocated once")
+    func relocatesTwice() throws {
+        try withScratchFolder { folder in
+            // The build folder moves along with the checkout, and the attachment with it.
+            func plan(_ name: String) -> TaskPlan {
+                var plan = TaskPlan(checkout: "/work/" + name)
+                plan.buildFolder = folder + "/" + name
+                return plan
+            }
+            let original = plan("AppA")
+            let (_, oldRules) = try makeBuildData(of: original, in: folder + "/AppA")
+            let attachment = try #require(original.attachment)
+            try write(original.linkFileList, to: attachment)
+            let moved = plan("AppC")
+            let expected = try moved.rules(try manifest(of: moved, in: folder))
+
+            // The first relocation signs the database for AppB, but the manifest keeps the compile
+            // task's MD5 of AppA, the task store the actions' hashes of AppA, and the patched
+            // attachment the name of its contents at AppA.
+            for (old, new) in [("AppA", "AppB"), ("AppB", "AppC")] {
+                let beside = BytePattern.Siblings(ofOld: [bytes("Shared")], ofNew: [bytes("Shared")])
+                let mapping = try PathMapping(
+                    pairs: [
+                        .init(old: "/work/" + old, new: "/work/" + new, siblings: beside),
+                        .init(old: folder + "/" + old, new: folder + "/" + new),
+                    ] + PathMapping.packageIdentityPairs(oldFolder: old, newFolder: new, siblings: beside),
+                    oldFolder: old, newFolder: new)
+                Relocator.patchTree(at: folder + "/" + old, mapping: mapping, tally: Tally())
+                try FileManager.default.moveItem(atPath: folder + "/" + old, toPath: folder + "/" + new)
+                let outcome = try SignatureRelocator.relocate(
+                    buildData: folder + "/" + new + "/XCBuildData", mapping: mapping)
+                #expect(outcome.unexplained.isEmpty)
+                #expect(outcome.rewritten == 8)
+            }
+            let patched = attachment.replacingOccurrences(of: "/AppA/", with: "/AppC/")
+            #expect(try contents(of: patched) == moved.linkFileList)
+            let relocated = try buildRules(in: folder + "/AppC/XCBuildData/build.db")
+            #expect(relocated == expected)
+            let link = try #require(relocated.first { $0.name.contains(":WriteAuxiliaryFile ") })
+            #expect(!oldRules.contains { $0.signature == link.signature })
+        }
+    }
+
     @Test("A task whose action does not hash to what it stores is left as it is")
     func unexplainedAction() throws {
         try withScratchFolder { folder in
