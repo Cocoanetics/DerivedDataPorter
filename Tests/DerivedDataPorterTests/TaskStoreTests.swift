@@ -6,12 +6,12 @@ import Testing
 
 @Suite("Swift Build's task store")
 struct TaskStoreTests {
-    private func mapping() throws -> PathMapping {
+    private func mapping(from old: String = "AppA", to new: String = "AppB") throws -> PathMapping {
         let beside = BytePattern.Siblings(ofOld: [bytes("Shared")], ofNew: [bytes("Shared")])
         return try PathMapping(
-            pairs: [.init(old: "/work/AppA", new: "/work/AppB", siblings: beside)]
-                + PathMapping.packageIdentityPairs(oldFolder: "AppA", newFolder: "AppB", siblings: beside),
-            oldFolder: "AppA", newFolder: "AppB")
+            pairs: [.init(old: "/work/" + old, new: "/work/" + new, siblings: beside)]
+                + PathMapping.packageIdentityPairs(oldFolder: old, newFolder: new, siblings: beside),
+            oldFolder: old, newFolder: new)
     }
 
     /// The plan as its manifest is read back.
@@ -127,6 +127,24 @@ struct TaskStoreTests {
             let relocated = try buildRules(in: buildData + "/build.db")
             #expect(relocated == expected)
             #expect(zip(relocated, oldRules).filter { $0.signature != $1.signature }.count == 6)
+        }
+    }
+
+    @Test("A folder relocated before is signed again for the next place as one relocated once")
+    func relocatesTwice() throws {
+        try withScratchFolder { folder in
+            let (buildData, _) = try makeBuildData(of: TaskPlan(checkout: "/work/AppA"), in: folder)
+            let moved = TaskPlan(checkout: "/work/AppC")
+            let expected = try moved.rules(try manifest(of: moved, in: folder))
+            // The first relocation signs the database for AppB, but the manifest keeps the compile
+            // task's MD5 and the task store the copy action's hash of AppA.
+            for mapping in [try mapping(from: "AppA", to: "AppB"), try mapping(from: "AppB", to: "AppC")] {
+                Relocator.patchTree(at: buildData, mapping: mapping, tally: Tally())
+                let outcome = try SignatureRelocator.relocate(buildData: buildData, mapping: mapping)
+                #expect(outcome.unexplained.isEmpty)
+                #expect(outcome.rewritten == 6)
+            }
+            #expect(try buildRules(in: buildData + "/build.db") == expected)
         }
     }
 
