@@ -1,7 +1,9 @@
 import Foundation
 
-/// All relocations in a host process share these utility workers. Chunking keeps a large tree
-/// from creating one operation per file, while leaving cores available to compilers.
+/// All relocations in a host process share these utility workers, one per active core: a single
+/// relocation uses them all, and several share them. Their work waits on the disk about as often
+/// as it computes, so fewer left cores idle. Chunking keeps a large tree from creating one
+/// operation per file.
 ///
 /// The calling thread works through the chunks itself, and helpers only join while a worker is
 /// free. Nobody ever waits for a thread that has not started yet: a caller waits only for a
@@ -18,7 +20,7 @@ enum ScanPool {
         case background
     }
 
-    static let workerCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+    static let workerCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
     private static let chunkSize = 128
     private static let workers = Workers(limit: workerCount)
 

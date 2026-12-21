@@ -45,8 +45,8 @@ packed decoding. `patchedFiles`, `indexedFiles` and `recordedFiles` count patche
 files, files the index let skip unopened, and files patched at recorded places.
 
 File patching, leftover checks, source comparison and module-cache scans share a
-process-wide utility queue with at most four workers and never more than half the
-active processors (at least one). Multiple relocations in a daemon share this
+process-wide utility queue with one worker per active processor, so that a single
+relocation uses every core. Multiple relocations in a daemon share this
 limit. It does not impose a cross-process limit on separate CLI invocations or
 change the module compiler's existing scheduling.
 
