@@ -208,7 +208,8 @@ public struct Relocation: Sendable {
             stepStart = Date()
         }
         try begin("index")
-        report.index = IndexStoreRelocator.relocate(root: newDerivedData, mapping: mapping, outcome: dropped)
+        report.index = IndexStoreRelocator.relocate(
+            root: newDerivedData, mapping: mapping, outcome: dropped, isCancelled: isCancelled)
         finish("index")
         try begin("directories")
         report.restoredDirectoryTimes = Relocator.restoreDirectoryTimes(
