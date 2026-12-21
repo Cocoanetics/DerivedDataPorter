@@ -7,23 +7,36 @@ import Foundation
 /// free. Nobody ever waits for a thread that has not started yet: a caller waits only for a
 /// worker that is running a chunk, and a worker never waits while it holds its place. That
 /// keeps the limit free of deadlocks when every thread of a pool is a caller.
+///
+/// A background job takes no place while a foreground job is open, so it never slows one down
+/// by more than the chunks it is already running. It waits, rather than gives up, and takes
+/// places again once no foreground job is left.
 enum ScanPool {
+    enum Priority: Sendable {
+        case foreground
+        case background
+    }
+
     static let workerCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
     private static let chunkSize = 128
     private static let workers = Workers(limit: workerCount)
 
-    static func perform(iterations: Int, body: @escaping @Sendable (Int) -> Void) {
+    static func perform(
+        iterations: Int, priority: Priority = .foreground, body: @escaping @Sendable (Int) -> Void
+    ) {
         let chunks = (iterations + chunkSize - 1) / chunkSize
         // Work started from a chunk already counts against the limit.
         guard chunks > 0, !Workers.isWorking else {
             for index in 0..<iterations { body(index) }
             return
         }
-        let job = Job(iterations: iterations, chunks: chunks, body: body)
+        if priority == .foreground { workers.beginForeground() }
+        defer { if priority == .foreground { workers.endForeground() } }
+        let job = Job(iterations: iterations, chunks: chunks, priority: priority, body: body)
         for _ in 0..<min(workerCount, chunks) - 1 {
             DispatchQueue.global(qos: .utility).async { job.help(workers) }
         }
-        while workers.acquire(waiting: true) {
+        while workers.acquire(for: priority, waiting: true) {
             defer { workers.release() }
             guard job.runNextChunk() else { break }
         }
@@ -36,16 +49,32 @@ enum ScanPool {
         private let condition = NSCondition()
         private let limit: Int
         private var busy = 0
+        private var foreground = 0
 
         init(limit: Int) { self.limit = limit }
 
         static var isWorking: Bool { Thread.current.threadDictionary[key] != nil }
 
+        /// Counts a foreground job from before it takes its first place until all its workers left.
+        func beginForeground() {
+            condition.lock()
+            foreground += 1
+            condition.unlock()
+        }
+
+        func endForeground() {
+            condition.lock()
+            foreground -= 1
+            condition.broadcast()
+            condition.unlock()
+        }
+
         /// Takes a place; waits for one only if `waiting`, which is never while holding one.
-        func acquire(waiting: Bool) -> Bool {
+        /// A background job gets none while a foreground job is open.
+        func acquire(for priority: Priority, waiting: Bool) -> Bool {
             condition.lock()
             defer { condition.unlock() }
-            while busy >= limit {
+            while busy >= limit || (priority == .background && foreground > 0) {
                 guard waiting else { return false }
                 condition.wait()
             }
@@ -58,7 +87,8 @@ enum ScanPool {
             Thread.current.threadDictionary[Self.key] = nil
             condition.lock()
             busy -= 1
-            condition.signal()
+            // Waiters of either priority may be asleep, and only some of them can take the place.
+            condition.broadcast()
             condition.unlock()
         }
     }
@@ -67,14 +97,16 @@ enum ScanPool {
         private let condition = NSCondition()
         private let iterations: Int
         private let chunks: Int
+        private let priority: Priority
         private let body: @Sendable (Int) -> Void
         private var next = 0
         private var helping = 0
         private var isClosed = false
 
-        init(iterations: Int, chunks: Int, body: @escaping @Sendable (Int) -> Void) {
+        init(iterations: Int, chunks: Int, priority: Priority, body: @escaping @Sendable (Int) -> Void) {
             self.iterations = iterations
             self.chunks = chunks
+            self.priority = priority
             self.body = body
         }
 
@@ -99,7 +131,7 @@ enum ScanPool {
             }
             helping += 1
             condition.unlock()
-            while workers.acquire(waiting: false) {
+            while workers.acquire(for: priority, waiting: false) {
                 defer { workers.release() }
                 guard runNextChunk() else { break }
             }

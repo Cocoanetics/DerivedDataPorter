@@ -26,7 +26,8 @@ struct ScanIndex: Codable, Sendable {
         // Context and sibling rules depend on the destination. Index raw occurrences so a
         // destination can never turn a cached negative into a match.
         let prefixes = FilePatcher.searchPrefixes(of: patterns)
-        ScanPool.perform(iterations: files.count) { index in
+        // Preparing an index is never urgent: relocations running meanwhile get every worker.
+        ScanPool.perform(iterations: files.count, priority: .background) { index in
             let file = files[index]
             let before = FileStamp(path: file)
             let absent = try? withMappedFile(at: file) { bytes in
