@@ -41,7 +41,7 @@ enum Relocator {
 
     struct RecordedPatch {
         let stamp: FileStamp
-        let entry: ScanIndex.Entry
+        var entry: ScanIndex.Entry
         /// Whether `entry` is what the scan that patched the file passed, not a seed index's record.
         /// It records no packed paths.
         var isScanned = false
@@ -239,7 +239,12 @@ enum Relocator {
             // Stamped before the look: a change after the stamp makes the final check read the file again.
             var patch = RecordedPatch(stamp: stamp, entry: recorded, isScanned: entry == nil)
             patch.isChecked = !check.finds(in: file, patch: patch, reach: reach)
-            if entry == nil, patch.isChecked { tally.add("checkedScannedFiles") }
+            if entry == nil, patch.isChecked {
+                // The final check does not look at the file again; tens of thousands of lists of places
+                // need not stay in memory until then.
+                patch.entry.candidates = []
+                tally.add("checkedScannedFiles")
+            }
             return .recorded(patch)
         }
     }
