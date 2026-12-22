@@ -82,9 +82,9 @@ struct ScanIndex: Sendable {
             guard let before = FileStamp(path: file) else { return }
             var entry = Entry(stamp: before, kind: Relocator.Kind(of: file))
             if entry.kind == .other {
-                let read: Void? = try? withMappedFile(at: file) { bytes in
+                let read: Void? = try? withMappedData(at: file) { bytes, data in
                     entry.hasCoverageData = MachOFile.mayHoldImages(bytes) && CoverageData.isPresent(inFileAt: file)
-                    entry.candidates = FilePatcher.candidates(of: prefixes, hashes: hashes, in: bytes)
+                    entry.candidates = FilePatcher.candidates(of: prefixes, hashes: hashes, in: bytes, within: data)
                     if PackedStrings.mayOccur(in: file) {
                         entry.packedHits = PackedStrings.hits(of: packedNeedles, in: bytes)
                     }

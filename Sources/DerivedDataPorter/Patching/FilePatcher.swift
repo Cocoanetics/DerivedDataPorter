@@ -6,9 +6,9 @@ enum FilePatcher {
     static func matches(
         of patterns: [BytePattern], hashes: PathHashes = PathHashes(), inFileAt path: String, tally: Tally? = nil
     ) throws -> [(offset: Int, pattern: BytePattern)] {
-        try withMappedFile(at: path) {
-            tally?.add("scannedBytes", $0.count)
-            return matches(of: patterns, hashes: hashes, in: $0)
+        try withMappedData(at: path) { bytes, data in
+            tally?.add("scannedBytes", data.reduce(0) { $0 + $1.count })
+            return matches(of: patterns, hashes: hashes, in: bytes, within: data)
         } ?? []
     }
 
@@ -17,8 +17,11 @@ enum FilePatcher {
     /// `candidates`, in increasing order, are the only offsets looked at instead of all of them.
     /// They must include every offset at which the shared beginning of a group of the patterns or
     /// a hash stands, as `candidates(of:hashes:in:)` records them; then the result is the same.
+    /// Without them, `data` are the ranges of `bytes` that may hold more than zeros, see
+    /// `dataRanges(of:info:)`: a sparse file's holes are left unread.
     static func matches(
-        of patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer, at candidates: [Int]? = nil
+        of patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer, at candidates: [Int]? = nil,
+        within data: [Range<Int>]? = nil
     ) -> [(offset: Int, pattern: BytePattern)] {
         guard let base = bytes.baseAddress else { return [] }
         let size = bytes.count
@@ -58,7 +61,7 @@ enum FilePatcher {
         if let candidates {
             for offset in candidates where offset + 1 < size { visit(offset) }
         } else {
-            scan.forEachCandidate(in: bytes) { offset in
+            scan.forEachCandidate(in: bytes, within: data) { offset in
                 visit(offset)
                 return true
             }
@@ -119,8 +122,10 @@ enum FilePatcher {
 
     /// Every offset at which one of `needles` or one of the hashes begins, in increasing order,
     /// whatever stands around it. A search for patterns that begin with these needles, or for
-    /// fewer hashes, finds nothing elsewhere.
-    static func candidates(of needles: [[UInt8]], hashes: PathHashes, in bytes: UnsafeRawBufferPointer) -> [Int] {
+    /// fewer hashes, finds nothing elsewhere. `data` are as for `matches(of:hashes:in:at:within:)`.
+    static func candidates(
+        of needles: [[UInt8]], hashes: PathHashes, in bytes: UnsafeRawBufferPointer, within data: [Range<Int>]? = nil
+    ) -> [Int] {
         guard let base = bytes.baseAddress else { return [] }
         func begins(at offset: Int) -> Bool {
             needles.contains { needle in
@@ -131,7 +136,7 @@ enum FilePatcher {
             return (0..<bytes.count).filter(begins(at:))
         }
         var found: [Int] = []
-        scan.forEachCandidate(in: bytes) { offset in
+        scan.forEachCandidate(in: bytes, within: data) { offset in
             if begins(at: offset) { found.append(offset) }
             return true
         }
@@ -258,11 +263,11 @@ enum FilePatcher {
     ) throws -> Int {
         var mayHoldImages = false
         let found =
-            try withMappedFile(at: path) { bytes -> [Match] in
+            try withMappedData(at: path) { bytes, data -> [Match] in
                 mayHoldImages = MachOFile.mayHoldImages(bytes)
                 if let recorded { return matches(of: patterns, hashes: hashes, in: bytes, at: recorded.candidates) }
-                tally?.add("scannedBytes", bytes.count)
-                return matches(of: patterns, hashes: hashes, in: bytes)
+                tally?.add("scannedBytes", data.reduce(0) { $0 + $1.count })
+                return matches(of: patterns, hashes: hashes, in: bytes, within: data)
             } ?? []
         // Coverage data holds paths compressed, where no search finds them.
         let hasCoverageData =
@@ -397,6 +402,14 @@ enum FilePatcher {
 
 /// Maps a file into memory for reading. An empty file is not mapped, and the result is nil.
 func withMappedFile<Result>(at path: String, _ body: (UnsafeRawBufferPointer) throws -> Result) throws -> Result? {
+    try withMappedData(at: path) { bytes, _ in try body(bytes) }
+}
+
+/// Maps a file into memory for reading, as `withMappedFile` does, and passes along the ranges of
+/// it that hold data, see `dataRanges(of:info:)`.
+func withMappedData<Result>(
+    at path: String, _ body: (UnsafeRawBufferPointer, _ data: [Range<Int>]) throws -> Result
+) throws -> Result? {
     let descriptor = open(path, O_RDONLY)
     guard descriptor >= 0 else { throw PorterError("Cannot open \(path): \(String(cString: strerror(errno)))") }
     defer { close(descriptor) }
@@ -414,7 +427,30 @@ func withMappedFile<Result>(at path: String, _ body: (UnsafeRawBufferPointer) th
         throw PorterError("Cannot map \(path): \(String(cString: strerror(errno)))")
     }
     defer { munmap(base, size) }
-    return try body(UnsafeRawBufferPointer(start: base, count: size))
+    return try body(UnsafeRawBufferPointer(start: base, count: size), dataRanges(of: descriptor, info: info))
+}
+
+/// The ranges of an open file that hold data, in increasing order. The rest are holes, which
+/// read as zeros. The compilation caches of a build are files of many gigabytes that are almost
+/// all holes: reading them through would fill memory with pages of zeros and take seconds.
+///
+/// A file that has a block for each of its bytes, a compressed file, and one whose holes the
+/// volume does not tell are a single range.
+func dataRanges(of descriptor: Int32, info: stat) -> [Range<Int>] {
+    let size = Int(info.st_size)
+    let whole = size > 0 ? [0..<size] : []
+    guard Int(info.st_blocks) * 512 < size, info.st_flags & UInt32(UF_COMPRESSED) == 0 else { return whole }
+    var ranges: [Range<Int>] = []
+    var position = 0
+    while position < size {
+        let start = lseek(descriptor, off_t(position), SEEK_DATA)
+        guard start >= 0 else { return errno == ENXIO ? ranges : whole }
+        let end = lseek(descriptor, start, SEEK_HOLE)
+        guard end > start else { return whole }
+        ranges.append(Int(start)..<min(Int(end), size))
+        position = Int(end)
+    }
+    return ranges
 }
 
 /// What shows that a file has not been written to, replaced or renamed since it was looked at.

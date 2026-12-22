@@ -97,6 +97,31 @@ struct AnchorScanTests {
         }
     }
 
+    @Test("Only the ranges of data are looked at, unless a string begins with a zero")
+    func scansDataOnly() {
+        let data = bytes("/work/AppA ") + [UInt8](repeating: 0, count: 20) + bytes("/work/AppA /work/AppA")
+        let starts = [0, 31, 42]
+        let ranges = [0..<4, 31..<32]
+        data.withUnsafeBytes { buffer in
+            func offsets(_ needles: [[UInt8]], within ranges: [Range<Int>]?) -> [Int] {
+                var found: [Int] = []
+                AnchorScan(needles: needles, hashes: false)?.forEachCandidate(in: buffer, within: ranges) {
+                    found.append($0)
+                    return true
+                }
+                return found
+            }
+            #expect(offsets([bytes("/w")], within: nil) == starts)
+            // A string that begins at the last byte of a range is still seen whole.
+            #expect(offsets([bytes("/w")], within: ranges) == [0, 31])
+            #expect(offsets([bytes("/w"), [0, 0]], within: ranges).filter { data[$0] != 0 } == starts)
+            let found = FilePatcher.matches(
+                of: [BytePattern(old: bytes("/work/AppA"), new: bytes("/work/AppB"))],
+                hashes: PathHashes(), in: buffer, within: ranges)
+            #expect(found.map(\.offset) == [0, 31])
+        }
+    }
+
     @Test("A pattern at the very end, and one too short for a pair of bytes, are found")
     func edges() {
         let short = [BytePattern(old: bytes("/"), new: bytes("_"))]

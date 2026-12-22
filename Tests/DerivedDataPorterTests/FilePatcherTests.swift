@@ -232,6 +232,52 @@ struct FilePatcherTests {
         }
     }
 
+    @Test("Only the parts of a sparse file that hold data are read, and what is in them is patched")
+    func skipsHoles() throws {
+        try withScratchFolder { folder in
+            let file = folder + "/data.v1"
+            let size = 256 << 20
+            let places = [0, 100 << 20, 200 << 20 + 5]
+            let descriptor = open(file, O_RDWR | O_CREAT, 0o644)
+            try #require(descriptor >= 0)
+            for place in places {
+                let path = bytes("/work/AppA/obj-\(place).o")
+                #expect(pwrite(descriptor, path, path.count, off_t(place)) == path.count)
+            }
+            #expect(ftruncate(descriptor, off_t(size)) == 0)
+            var info = stat()
+            #expect(fstat(descriptor, &info) == 0)
+            let data = dataRanges(of: descriptor, info: info)
+            close(descriptor)
+
+            // Each written place lies in a range; a volume without holes gives the whole file.
+            for place in places { #expect(data.contains { $0.contains(place) }) }
+            #expect(zip(data, data.dropFirst()).allSatisfy { $0.upperBound <= $1.lowerBound })
+            let isSparse = Int(info.st_blocks) * 512 < size
+            if isSparse { #expect(data.reduce(0) { $0 + $1.count } < size / 16) } else { #expect(data == [0..<size]) }
+
+            let tally = Tally()
+            #expect(try FilePatcher.matches(of: [moved], inFileAt: file, tally: tally).map(\.offset) == places)
+            #expect(isSparse ? tally["scannedBytes"] < size / 16 : tally["scannedBytes"] == size)
+            #expect(try FilePatcher.patch(fileAt: file, patterns: [moved]) == 3)
+            #expect(try FilePatcher.matches(of: [moved], inFileAt: file).isEmpty)
+            let patched = try FileHandle(forReadingFrom: URL(fileURLWithPath: file))
+            defer { try? patched.close() }
+            try patched.seek(toOffset: UInt64(places[2]))
+            #expect(text(Array(try patched.read(upToCount: 10) ?? Data())) == "/work/AppB")
+        }
+    }
+
+    @Test("A file without holes is one range of data, an empty one none")
+    func dataOfDenseFiles() throws {
+        try withScratchFolder { folder in
+            try write("/work/AppA/main.c", to: folder + "/file")
+            try write([UInt8](), to: folder + "/empty")
+            #expect(try withMappedData(at: folder + "/file") { $1 } == [0..<17])
+            #expect(try withMappedData(at: folder + "/empty") { $1 } == nil)
+        }
+    }
+
     @Test("A stamp shows whether a file was written to or replaced")
     func stamps() throws {
         try withScratchFolder { folder in

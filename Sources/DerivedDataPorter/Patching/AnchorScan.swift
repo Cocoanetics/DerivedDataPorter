@@ -32,14 +32,23 @@ struct AnchorScan {
 
     /// Calls `candidate` with every offset where a string's first two bytes or a hash's `-` and
     /// first digit stand, in increasing order, until it returns false. The caller checks the rest.
-    func forEachCandidate(in bytes: UnsafeRawBufferPointer, _ candidate: (Int) -> Bool) {
+    ///
+    /// `data`, in increasing order, are the ranges of `bytes` that may hold something other than
+    /// zeros, see `dataRanges(of:info:)`. Where no string begins with a zero, only they are looked at,
+    /// so that the pages of the rest are never read.
+    func forEachCandidate(
+        in bytes: UnsafeRawBufferPointer, within data: [Range<Int>]? = nil, _ candidate: (Int) -> Bool
+    ) {
         guard bytes.count >= 2 else { return }
+        let ranges = firsts[0] ? [0..<bytes.count] : data ?? [0..<bytes.count]
         firsts.withUnsafeBufferPointer { firsts in
             pairs.withUnsafeBufferPointer { pairs in
-                for offset in 0..<bytes.count - 1 where firsts[Int(bytes[offset])] {
-                    let key = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
-                    guard pairs[key >> 6] & 1 << UInt64(key & 63) != 0 else { continue }
-                    guard candidate(offset) else { return }
+                for range in ranges {
+                    for offset in range.clamped(to: 0..<bytes.count - 1) where firsts[Int(bytes[offset])] {
+                        let key = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+                        guard pairs[key >> 6] & 1 << UInt64(key & 63) != 0 else { continue }
+                        guard candidate(offset) else { return }
+                    }
                 }
             }
         }
