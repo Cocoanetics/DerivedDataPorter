@@ -70,6 +70,27 @@ struct Relocate: ParsableCommand {
     @Flag(help: "Write --scan-index for the source seed without cloning or relocating it.")
     var prepareIndexOnly = false
 
+    @Flag(
+        help: """
+            Print the report as one JSON object on standard output instead of the table. Exits with \
+            2 if a file still mentions an old path, 143 after SIGTERM, 64 after a usage error, 1 \
+            after any other error.
+            """)
+    var json = false
+
+    @Flag(help: "Print each step's progress on standard error, one JSON object a line.")
+    var progressJson = false
+
+    @Option(help: "Use at most this many scan workers, the calling thread included.")
+    var maxWorkers: Int?
+
+    @Flag(
+        help: """
+            Read changes to the running relocation from standard input, one a line: `max-workers <n>` \
+            sets the worker cap, `raise user-initiated` (or another QoS class) raises the QoS.
+            """)
+    var controlStdin = false
+
     func validate() throws {
         if prepareIndexOnly && scanIndex == nil {
             throw ValidationError("--prepare-index-only requires --scan-index.")
@@ -80,6 +101,7 @@ struct Relocate: ParsableCommand {
     }
 
     func run() throws {
+        let termination = Termination()
         let relocation = try Relocation(
             oldWorktree: oldWorktree,
             newWorktree: newWorktree,
@@ -94,14 +116,40 @@ struct Relocate: ParsableCommand {
         )
         let indexURL = scanIndex.map { URL(fileURLWithPath: $0) }
         if prepareIndexOnly, let indexURL {
+            let start = Date()
             try relocation.prepareIndex(at: indexURL)
+            termination.finish()
+            if json { try printJSON(ReportJSON(preparedIndexIn: Date().timeIntervalSince(start))) }
             return
         }
-        let report = try relocation.run(indexAt: indexURL)
-        print(report.summary)
-        print(
-            "scan: \(report.scannedBytes) bytes, \(report.indexedFiles) indexed files skipped, "
-                + "\(report.recordedFiles) patched at recorded offsets, \(report.patchedFiles) patched files"
-        )
+        let progress = ProgressLines(isEnabled: progressJson)
+        let priority = RelocationPriority(maximumWorkers: maxWorkers)
+        if controlStdin { PriorityControl.listen(changing: priority) }
+        let report: Relocation.Report
+        do {
+            report = try termination.cancellable {
+                try relocation.run(
+                    indexAt: indexURL, priority: priority, isCancelled: { termination.isRequested },
+                    progress: progress.write)
+            }
+        } catch is CancellationError {
+            throw ExitCode(Termination.exitCode)
+        }
+        if json {
+            try printJSON(ReportJSON(report))
+        } else {
+            print(report.summary)
+            print(
+                "scan: \(report.scannedBytes) bytes, \(report.indexedFiles) indexed files skipped, "
+                    + "\(report.recordedFiles) patched at recorded offsets, \(report.patchedFiles) patched files"
+            )
+        }
+        if !report.isComplete { throw ExitCode(2) }
+    }
+
+    private func printJSON(_ value: some Encodable) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        print(String(decoding: try encoder.encode(value), as: UTF8.self))
     }
 }

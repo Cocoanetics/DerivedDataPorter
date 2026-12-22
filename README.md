@@ -81,6 +81,17 @@ deprecated `--build-system native` is not supported.
 | `--from-other <path>` `--to-other <path>` | One more path the build folder names that differs for the new checkout, such as the second folder Xcode.app keeps for a package, see [Docs/Index.md](Docs/Index.md). Repeatable |
 | `--scan-index <file>` | Read a seed index written with `--prepare-index-only`: only the files and the places in them it recorded are looked at, see [Docs/SeedScanIndex.md](Docs/SeedScanIndex.md) |
 | `--verify-all` | Read every patched file in full when checking for leftover paths, not only around the places a path may begin |
+| `--json` | Print the report as one JSON object on standard output (`version`, `isComplete`, `leftovers`, the durations and `steps`, `scannedBytes`, `patchedFiles`, `indexedFiles`, `recordedFiles`, `notes`, `summary`); also with `--prepare-index-only`, which has the same keys with empty lists and zeros |
+| `--progress-json` | Print each step's progress on standard error, one `{"step","done","total"}` object a line; `total` is left out on the line that begins a step. After an error, a plain-text `Error: …` line follows |
+| `--max-workers <n>` | Use at most this many scan workers, the calling thread included |
+| `--control-stdin` | Read changes while the relocation runs from standard input, one a line: `max-workers <n>`, or `raise <qos>` with `utility`, `default`, `user-initiated` or `user-interactive` |
+
+`relocate` exits with 0 when no file mentions an old path any more, 2 when some still do (the
+report's `leftovers`), 64 when the options are wrong, 1 after any other error and 143 after
+SIGTERM. SIGTERM stops the relocation between files and ends the compilers it started; the
+half-patched destination is left for the caller to remove. A SIGTERM that comes once the
+relocation is done changes nothing: the report is printed in full and the status is 0 or 2. One
+that comes before the tool has begun to listen for it ends the process by the signal itself.
 
 A folder beside the checkout or the build folder whose name begins with theirs, `AppAShared`
 beside `AppA`, is taken not to have moved: its paths stay as they are, see

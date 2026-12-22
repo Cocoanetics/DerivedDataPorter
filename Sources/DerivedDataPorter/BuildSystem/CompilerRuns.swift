@@ -42,12 +42,12 @@ extension ModuleRelocator {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = outputHandle
         process.standardError = errorHandle
-        guard (try? process.run()) != nil else { return nil }
+        guard ChildProcesses.shared.start(process) else { return nil }
         // A compiler that hangs must not hang the relocation.
         let identifier = process.processIdentifier
         let watchdog = DispatchWorkItem { kill(identifier, SIGKILL) }
         DispatchQueue.global().asyncAfter(deadline: .now() + compilerTimeout, execute: watchdog)
-        process.waitUntilExit()
+        ChildProcesses.shared.wait(for: process)
         watchdog.cancel()
         return process.terminationReason == .exit ? process.terminationStatus : nil
     }

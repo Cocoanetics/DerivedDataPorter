@@ -425,11 +425,11 @@ enum Relocator {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return false }
+        guard ChildProcesses.shared.start(process) else { return false }
         let identifier = process.processIdentifier
         let watchdog = DispatchWorkItem { kill(identifier, SIGKILL) }
         DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: watchdog)
-        process.waitUntilExit()
+        ChildProcesses.shared.wait(for: process)
         watchdog.cancel()
         return process.terminationReason == .exit && process.terminationStatus == 0
     }
