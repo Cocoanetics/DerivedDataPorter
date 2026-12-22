@@ -225,14 +225,21 @@ public struct Relocation: Sendable {
             mapping.taskHashes += customTasks.hashes
             report.customTasks.add(customTasks.outcome)
             finish("plugins")
-            try begin("signatures")
-            report.signatures.add(
-                try SignatureRelocator.relocate(buildData: folder, mapping: mapping, scheduling: priority))
-            finish("signatures")
-            try begin("swift driver")
-            report.buildRecords.add(SwiftDriverRecord.relocate(buildData: folder, mapping: mapping))
-            finish("swift driver")
         }
+        // Each build folder has a database and driver records of its own: they are signed at once.
+        let signing = mapping
+        try begin("signatures")
+        let signatures = try Self.eachAtOnce(buildData, priority: priority) { folder in
+            try SignatureRelocator.relocate(buildData: folder, mapping: signing, scheduling: priority)
+        }
+        for outcome in signatures { report.signatures.add(outcome) }
+        finish("signatures")
+        try begin("swift driver")
+        let records = try Self.eachAtOnce(buildData, priority: priority) {
+            SwiftDriverRecord.relocate(buildData: $0, mapping: signing)
+        }
+        for outcome in records { report.buildRecords.add(outcome) }
+        finish("swift driver")
         try begin("plugins")
         report.plugins = PluginRecord.relocate(root: newDerivedData, mapping: mapping)
         finish("plugins")
@@ -293,6 +300,24 @@ extension Relocation {
         let roots = [root, root + "/DerivedData"].flatMap { [$0, $0 + "/Index.noindex"] }
         return roots.flatMap { root in ["Build", "out"].map { root + "/" + $0 + "/Intermediates.noindex" } }
             .filter { FileManager.default.fileExists(atPath: $0 + "/XCBuildData") }
+    }
+
+    /// `body` for each of `folders` at once, on threads outside the scan pool so that the pool
+    /// still spreads the work inside each of them; the results in the order of `folders`, or the
+    /// first error.
+    ///
+    /// Each folder takes a place of `priority` for its thread, so that its cap holds for all of
+    /// them together: under a cap of one they run one after another.
+    static func eachAtOnce<Result>(
+        _ folders: [String], priority: RelocationPriority?, _ body: @escaping @Sendable (String) throws -> Result
+    ) throws -> [Result] {
+        let results = Slots<Swift.Result<Result, any Error>>(count: folders.count)
+        DispatchQueue.concurrentPerform(iterations: folders.count) { index in
+            let run = { Swift.Result { try body(folders[index]) } }
+            let result = priority.map { $0.withPlace(run) } ?? run()
+            results.set(index, result)
+        }
+        return try results.all.compactMap { try $0?.get() }
     }
 
     /// Whether a build keeps its SDK modules inside the build folder, which makes their names hash its path.

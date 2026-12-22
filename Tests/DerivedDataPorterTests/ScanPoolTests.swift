@@ -458,4 +458,100 @@ struct ScanPoolTests {
         #expect(activity.completed == 6 * 512)
         #expect(activity.peak <= Self.limit)
     }
+
+    /// The threads working for a relocation at a time, each counted once however deep it is in.
+    private final class Threads: @unchecked Sendable {
+        let lock = NSLock()
+        var depth: [UInt64: Int] = [:]
+        var peak = 0
+        var completed = 0
+
+        func working<Result>(_ body: () throws -> Result) rethrows -> Result {
+            var identifier: UInt64 = 0
+            pthread_threadid_np(nil, &identifier)
+            lock.withLock {
+                depth[identifier, default: 0] += 1
+                peak = max(peak, depth.count)
+            }
+            defer {
+                lock.withLock {
+                    depth[identifier, default: 1] -= 1
+                    if depth[identifier] == 0 { depth[identifier] = nil }
+                }
+            }
+            return try body()
+        }
+    }
+
+    @Test("Build folders signed at once stay within the cap of their relocation, scans included")
+    func foldersShareCap() throws {
+        let threads = Threads()
+        let pool = ScanPool.Workers(limit: Self.limit)
+        let priority = RelocationPriority(qos: .userInitiated, maximumWorkers: 2)
+        let folders = (0..<4).map { "folder \($0)" }
+        let names = try Relocation.eachAtOnce(folders, priority: priority) { folder in
+            threads.working {
+                // Work of the step itself, then a scan whose helpers need places of their own.
+                Thread.sleep(forTimeInterval: 0.001)
+                ScanPool.perform(iterations: 128 * 8, workers: pool, scheduling: priority) { _ in
+                    threads.working {
+                        Thread.sleep(forTimeInterval: 0.00001)
+                        threads.lock.withLock { threads.completed += 1 }
+                    }
+                }
+                return folder
+            }
+        }
+        #expect(names == folders)
+        #expect(threads.completed == 4 * 128 * 8)
+        #expect(threads.peak <= 2)
+    }
+
+    @Test("Build folders are signed at once without a cap, and under one that allows it")
+    func foldersRunTogether() throws {
+        for priority in [nil, RelocationPriority(maximumWorkers: 2)] {
+            let started = DispatchGroup()
+            for _ in 0..<2 { started.enter() }
+            let met = try Relocation.eachAtOnce(["a", "b"], priority: priority) { _ in
+                started.leave()
+                return started.wait(timeout: .now() + 5) == .success
+            }
+            #expect(met == [true, true])
+        }
+    }
+
+    @Test("A cap raised while folders are signed lets the waiting ones start")
+    func raisedCapLetsFoldersIn() {
+        let priority = RelocationPriority(maximumWorkers: 1)
+        let first = DispatchSemaphore(value: 0)
+        let second = DispatchSemaphore(value: 0)
+        let finish = DispatchSemaphore(value: 0)
+        final class Order: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let order = Order()
+        let done = DispatchGroup()
+        onOwnThread(group: done) {
+            _ = try? Relocation.eachAtOnce(["a", "b"], priority: priority) { _ in
+                let position = order.lock.withLock {
+                    order.count += 1
+                    return order.count
+                }
+                if position == 1 {
+                    first.signal()
+                    _ = finish.wait(timeout: .now() + 5)
+                } else {
+                    second.signal()
+                }
+            }
+        }
+        #expect(first.wait(timeout: .now() + 5) == .success)
+        // The first folder holds the only place.
+        #expect(second.wait(timeout: .now() + 0.2) == .timedOut)
+        priority.maximumWorkers = 2
+        #expect(second.wait(timeout: .now() + 5) == .success)
+        finish.signal()
+        done.wait()
+    }
 }

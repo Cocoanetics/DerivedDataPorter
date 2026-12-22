@@ -98,6 +98,10 @@ enum SQLitePatcher {
         // All affected rows are collected before the first update changes anything. One pass over
         // the table looks for many patterns: reading the rows is what takes the time.
         var affected: [[Cell]: Cell] = [:]
+        // Rows are updated in the order the scan found them, which is the order of the table: in
+        // the order of a dictionary, each update touches other pages than the one before, and a
+        // large database takes several times as long, mostly spilling and journalling pages.
+        var order: [[Cell]] = []
         let needles = patterns.map(\.old) + hashes.patterns.map(\.old)
         for start in stride(from: 0, to: needles.count, by: patternsPerQuery) {
             let chunk = needles[start..<min(start + patternsPerQuery, needles.count)]
@@ -109,12 +113,14 @@ enum SQLitePatcher {
                 WHERE \(found)
                 """
             for row in try database.rows(select, chunk.map { .blob($0) }) {
-                affected[Array(row.dropFirst())] = row[0]
+                let identity = Array(row.dropFirst())
+                if affected.updateValue(row[0], forKey: identity) == nil { order.append(identity) }
             }
         }
 
         var replacements = 0
-        for (identity, value) in affected {
+        for identity in order {
+            guard let value = affected[identity] else { continue }
             let patched: Cell
             switch value {
             case .text(var bytes):
