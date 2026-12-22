@@ -248,6 +248,11 @@ struct FilePatcherTests {
             var info = stat()
             #expect(fstat(descriptor, &info) == 0)
             let data = dataRanges(of: descriptor, info: info)
+            // Data written past the size the ranges are taken for, as a file growing meanwhile has.
+            let appended = bytes("/work/AppA/late.o")
+            #expect(pwrite(descriptor, appended, appended.count, off_t(size + 64 << 20)) == appended.count)
+            #expect(dataRanges(of: descriptor, info: info) == data)
+            #expect(ftruncate(descriptor, off_t(size)) == 0)
             close(descriptor)
 
             // Each written place lies in a range; a volume without holes gives the whole file.

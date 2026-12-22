@@ -436,6 +436,9 @@ func withMappedData<Result>(
 ///
 /// A file that has a block for each of its bytes, a compressed file, and one whose holes the
 /// volume does not tell are a single range.
+///
+/// The ranges lie within the size in `info`, which is that of the mapping: data that another
+/// process writes past it meanwhile is not part of the mapping, and is left out.
 func dataRanges(of descriptor: Int32, info: stat) -> [Range<Int>] {
     let size = Int(info.st_size)
     let whole = size > 0 ? [0..<size] : []
@@ -445,6 +448,7 @@ func dataRanges(of descriptor: Int32, info: stat) -> [Range<Int>] {
     while position < size {
         let start = lseek(descriptor, off_t(position), SEEK_DATA)
         guard start >= 0 else { return errno == ENXIO ? ranges : whole }
+        guard Int(start) < size else { return ranges }
         let end = lseek(descriptor, start, SEEK_HOLE)
         guard end > start else { return whole }
         ranges.append(Int(start)..<min(Int(end), size))
