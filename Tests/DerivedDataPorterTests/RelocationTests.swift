@@ -448,6 +448,60 @@ struct RelocationTests {
         }
     }
 
+    @Test("A run retains a raise between phases, restores caller QoS, and finishes its handle")
+    func finishesPriority() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let thread = Thread {
+                defer { continuation.resume() }
+                do {
+                    try Self.checkFinishedPriority()
+                } catch {
+                    Issue.record(error)
+                }
+            }
+            thread.qualityOfService = .background
+            thread.start()
+        }
+    }
+
+    private static func checkFinishedPriority() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            let priority = RelocationPriority(qos: .background, maximumWorkers: 1)
+            #expect(pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, -5) == 0)
+            var relativePriority: Int32 = 0
+            var original = qos_class_self()
+            #expect(pthread_get_qos_class_np(pthread_self(), &original, &relativePriority) == 0)
+            #expect(relativePriority == -5)
+            let report = try world.relocation().run(
+                priority: priority,
+                progress: { step, _, _ in
+                    if step == "files" { priority.raise(to: .userInitiated) }
+                    if step == "source times" {
+                        #expect(qos_class_self() == QOS_CLASS_USER_INITIATED)
+                    }
+                })
+            #expect(report.isComplete)
+            var restored = qos_class_self()
+            #expect(pthread_get_qos_class_np(pthread_self(), &restored, &relativePriority) == 0)
+            #expect(restored == original)
+            #expect(relativePriority == -5)
+            priority.raise(to: .userInteractive)
+            #expect(priority.qos == .userInitiated)
+
+            let cancelled = RelocationPriority(qos: .background)
+            #expect(throws: CancellationError.self) {
+                try world.relocation().run(priority: cancelled, isCancelled: { true })
+            }
+            cancelled.raise(to: .userInitiated)
+            #expect(cancelled.qos == .background)
+            #expect(pthread_get_qos_class_np(pthread_self(), &restored, &relativePriority) == 0)
+            #expect(restored == original)
+            #expect(relativePriority == -5)
+        }
+    }
+
     @Test("A cancelled relocation stops before the files it has not begun and throws")
     func cancels() throws {
         try withScratchFolder { root in

@@ -7,7 +7,7 @@ import Foundation
 ///         oldBuildFolder: seed + "/.build", newBuildFolder: checkout + "/.build"
 ///     ).run()
 ///
-/// `run()` blocks and shares a bounded utility pool with other relocations, so call it off the main actor. When it
+/// `run()` blocks and shares a bounded worker pool with other relocations, so call it off the main actor. When it
 /// throws, including when it was cancelled, remove the new build folder and build from nothing.
 public struct Relocation: Sendable {
     let oldWorktree: String
@@ -109,6 +109,8 @@ public struct Relocation: Sendable {
     /// the folder cannot be copied; everything it merely could not reproduce is in the report.
     ///
     /// - Parameters:
+    ///   - priority: Optional mutable QoS and worker cap for this run. Use a fresh handle per run.
+    ///     Raises take effect between chunks; the calling thread's original QoS is restored on return.
     ///   - indexURL: A seed index written by `prepareIndex(at:)` for the old build folder.
     ///   - isCancelled: Asked between the steps and between the files of a step, from any thread and
     ///     often, so it should be quick. Once it returns true, `run()` throws `CancellationError`
@@ -118,10 +120,19 @@ public struct Relocation: Sendable {
     ///     files how many of them are done of how many. It is called from the thread the step runs
     ///     on, one call at a time, so it should be quick as well.
     public func run(
-        indexAt indexURL: URL? = nil, isCancelled: @escaping @Sendable () -> Bool = { false },
+        indexAt indexURL: URL? = nil, priority: RelocationPriority? = nil,
+        isCancelled: @escaping @Sendable () -> Bool = { false },
         progress: @escaping @Sendable (_ step: String, _ completed: Int, _ total: Int?) -> Void = { _, _, _ in }
     ) throws -> Report {
-        let monitor = Monitor(isCancelled: isCancelled, progress: progress)
+        var originalRelativePriority: Int32 = 0
+        var originalQoS = qos_class_self()
+        pthread_get_qos_class_np(pthread_self(), &originalQoS, &originalRelativePriority)
+        if let priority { pthread_set_qos_class_self_np(priority.qos.rawValue, 0) }
+        defer {
+            priority?.finish()
+            if priority != nil { pthread_set_qos_class_self_np(originalQoS, originalRelativePriority) }
+        }
+        let monitor = Monitor(isCancelled: isCancelled, progress: progress, scheduling: priority)
         var report = Report()
         let start = Date()
         try monitor.checkCancellation()
@@ -150,6 +161,7 @@ public struct Relocation: Sendable {
         var stepStart = Date()
         func begin(_ step: String) throws {
             try monitor.checkCancellation()
+            priority?.applyToCaller()
             monitor.progress(step, 0, nil)
         }
         func finish(_ step: String) {
@@ -173,7 +185,8 @@ public struct Relocation: Sendable {
         let listing = TreeListing(root: newDerivedData)
         finish("listing")
         try begin("caches")
-        let dropped = IndexStoreRelocator.dropCaches(root: newDerivedData, mapping: mapping, listing: listing)
+        let dropped = IndexStoreRelocator.dropCaches(
+            root: newDerivedData, mapping: mapping, listing: listing, scheduling: priority)
         finish("caches")
         try monitor.checkCancellation()
         // What was cloned just now has never run. A folder that was there already may have.
@@ -214,7 +227,8 @@ public struct Relocation: Sendable {
             report.customTasks.add(customTasks.outcome)
             finish("plugins")
             try begin("signatures")
-            report.signatures.add(try SignatureRelocator.relocate(buildData: folder, mapping: mapping))
+            report.signatures.add(
+                try SignatureRelocator.relocate(buildData: folder, mapping: mapping, scheduling: priority))
             finish("signatures")
             try begin("swift driver")
             report.buildRecords.add(SwiftDriverRecord.relocate(buildData: folder, mapping: mapping))
@@ -228,14 +242,15 @@ public struct Relocation: Sendable {
             let mapping = mapping
             report.modules = ModuleRelocator.relocate(
                 buildData: buildData, root: newDerivedData, oldPath: { mapping.reversing(in: $0) },
-                listing: listing, isCancelled: isCancelled)
+                listing: listing, scheduling: priority, isCancelled: isCancelled)
             try monitor.checkCancellation()
             report.stepDurations += report.modules.durations.map { ("modules: " + $0.part, $0.duration) }
             stepStart = Date()
         }
         try begin("index")
         report.index = IndexStoreRelocator.relocate(
-            root: newDerivedData, mapping: mapping, outcome: dropped, listing: listing, isCancelled: isCancelled)
+            root: newDerivedData, mapping: mapping, outcome: dropped, listing: listing, scheduling: priority,
+            isCancelled: isCancelled)
         finish("index")
         try begin("directories")
         report.restoredDirectoryTimes = Relocator.restoreDirectoryTimes(

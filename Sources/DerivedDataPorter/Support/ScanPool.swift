@@ -44,7 +44,6 @@ enum ScanPool {
     }
 
     static let workerCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
-    private static let chunkSize = 128
     /// The places every relocation of the process shares.
     static let shared = Workers(limit: workerCount)
 
@@ -52,6 +51,7 @@ enum ScanPool {
     /// places of their own, so that what they measure is not shared with other tests.
     static func perform(
         iterations: Int, priority: Priority = .foreground, workers: Workers = shared,
+        scheduling: RelocationPriority? = nil, chunkSize: Int = 128,
         body: @escaping @Sendable (Int) -> Void
     ) {
         let chunks = (iterations + chunkSize - 1) / chunkSize
@@ -62,16 +62,39 @@ enum ScanPool {
         }
         if priority == .foreground { workers.beginForeground() }
         defer { if priority == .foreground { workers.endForeground() } }
-        let job = Job(iterations: iterations, chunks: chunks, priority: priority, body: body)
+        // The enclosing relocation restores the caller's QoS on return. Keep any raise
+        // here for the serial work between pool phases as well.
+        if let scheduling { pthread_set_qos_class_self_np(scheduling.qos.rawValue, 0) }
+        let job = Job(
+            iterations: iterations, chunks: chunks, priority: priority, scheduling: scheduling,
+            chunkSize: chunkSize, body: body)
         let helperQoS = priority.helperQoS()
-        for _ in 0..<min(workers.limit, chunks) - 1 {
+        for _ in 0..<(scheduling == nil ? min(workers.limit, chunks) - 1 : 0) {
             DispatchQueue.global(qos: helperQoS).async { job.help(workers) }
         }
-        while workers.acquire(for: priority, waiting: true) {
+        while job.waitForCapacity() {
+            if let scheduling {
+                scheduling.applyToCaller()
+                job.addHelpers(workers)
+            }
+            guard workers.acquire(for: priority, waiting: true) else { break }
             defer { workers.release(for: priority) }
-            guard job.runNextChunk() else { break }
+            // Capacity may have changed while acquiring the shared place. Retry without
+            // holding it if another worker took the last place allowed to this job.
+            _ = job.runNextChunk()
         }
         job.close()
+    }
+
+    /// Module tasks keep their existing dispatch behavior unless a caller supplies controls.
+    static func concurrentPerform(
+        iterations: Int, scheduling: RelocationPriority?, body: @escaping @Sendable (Int) -> Void
+    ) {
+        if let scheduling {
+            perform(iterations: iterations, scheduling: scheduling, chunkSize: 1, body: body)
+        } else {
+            DispatchQueue.concurrentPerform(iterations: iterations, execute: body)
+        }
     }
 
     /// Places for workers across all jobs.
@@ -83,7 +106,18 @@ enum ScanPool {
         private var busyInBackground = 0
         private var foreground = 0
 
-        init(limit: Int) { self.limit = limit }
+        /// Enqueues without waiting for the helper to start. Tests can hold queued work here.
+        let enqueue: @Sendable (DispatchQoS.QoSClass, @escaping @Sendable () -> Void) -> Void
+
+        init(
+            limit: Int,
+            enqueue: @escaping @Sendable (DispatchQoS.QoSClass, @escaping @Sendable () -> Void) -> Void = { qos, body in
+                DispatchQueue.global(qos: qos).async(execute: body)
+            }
+        ) {
+            self.limit = limit
+            self.enqueue = enqueue
+        }
 
         static var isWorking: Bool { Thread.current.threadDictionary[key] != nil }
 
@@ -140,27 +174,65 @@ enum ScanPool {
         private let iterations: Int
         private let chunks: Int
         private let priority: Priority
+        private let scheduling: RelocationPriority?
+        private let chunkSize: Int
+        private var active = 0
+        private var submitted: [UInt32: Int] = [:]
         private let body: @Sendable (Int) -> Void
         private var next = 0
         private var helping = 0
         private var isClosed = false
 
-        init(iterations: Int, chunks: Int, priority: Priority, body: @escaping @Sendable (Int) -> Void) {
+        init(
+            iterations: Int, chunks: Int, priority: Priority, scheduling: RelocationPriority?,
+            chunkSize: Int, body: @escaping @Sendable (Int) -> Void
+        ) {
             self.iterations = iterations
             self.chunks = chunks
             self.priority = priority
             self.body = body
+            self.scheduling = scheduling
+            self.chunkSize = chunkSize
         }
 
-        /// Runs one chunk; false once every chunk has been taken.
-        func runNextChunk() -> Bool {
+        /// The caller waits for this job while holding no shared worker place. A chunk may
+        /// still be taken by a helper before the caller acquires one, so runNextChunk rechecks.
+        func waitForCapacity() -> Bool {
             condition.lock()
+            defer { condition.unlock() }
+            while let scheduling, active >= (scheduling.maximumWorkers ?? Int.max), next < chunks {
+                condition.wait()
+            }
+            return next < chunks
+        }
+
+        /// Runs one chunk without waiting; false when exhausted, capped or at stale helper QoS.
+        func runNextChunk(helperQoS: DispatchQoS.QoSClass? = nil) -> Bool {
+            condition.lock()
+            if let scheduling {
+                if active >= (scheduling.maximumWorkers ?? Int.max)
+                    || (helperQoS != nil && helperQoS != scheduling.qos)
+                {
+                    condition.unlock()
+                    return false
+                }
+                if helperQoS == nil { scheduling.applyToCaller() }
+            }
             let chunk = next
-            if chunk < chunks { next += 1 }
+            if chunk < chunks {
+                next += 1
+                active += 1
+            }
             condition.unlock()
             guard chunk < chunks else { return false }
-            let start = chunk * ScanPool.chunkSize
-            for index in start..<min(start + ScanPool.chunkSize, iterations) { body(index) }
+            defer {
+                condition.lock()
+                active -= 1
+                condition.broadcast()
+                condition.unlock()
+            }
+            let start = chunk * chunkSize
+            for index in start..<min(start + chunkSize, iterations) { body(index) }
             return true
         }
 
@@ -170,11 +242,28 @@ enum ScanPool {
             return next < chunks
         }
 
+        /// Reserve queued helpers so a fast caller cannot flood the dispatch queue.
+        func addHelpers(_ workers: Workers) {
+            guard let scheduling else { return }
+            condition.lock()
+            defer { condition.unlock() }
+            let wanted = min(workers.limit, scheduling.maximumWorkers ?? workers.limit, chunks - next)
+            let qos = scheduling.qos
+            let key = qos.rawValue.rawValue
+            // Blocks at an older QoS may remain queued indefinitely. They cannot reserve
+            // places for the current QoS and will be turned away when they eventually start.
+            while !isClosed, submitted[key, default: 0] + helping < wanted - 1 {
+                submitted[key, default: 0] += 1
+                workers.enqueue(qos) { self.help(workers, qos: qos) }
+            }
+        }
+
         /// A helper joins only while the job is open. It leaves once no chunk is left, or once no place
         /// is free or bound to come to its job (see `Workers.acquire`).
-        func help(_ workers: Workers) {
+        func help(_ workers: Workers, qos: DispatchQoS.QoSClass? = nil) {
             condition.lock()
-            guard !isClosed else {
+            if let qos { submitted[qos.rawValue.rawValue, default: 0] -= 1 }
+            guard !isClosed, qos == nil || qos == scheduling?.qos else {
                 condition.unlock()
                 return
             }
@@ -183,12 +272,13 @@ enum ScanPool {
             // The last chunk is taken by a worker whose release wakes a helper waiting here.
             while workers.acquire(for: priority, waiting: false, while: { hasChunksLeft }) {
                 defer { workers.release(for: priority) }
-                guard runNextChunk() else { break }
+                guard runNextChunk(helperQoS: qos) else { break }
             }
             condition.lock()
             helping -= 1
             condition.broadcast()
             condition.unlock()
+            if let qos, qos != scheduling?.qos { addHelpers(workers) }
         }
 
         /// Turns away helpers that have not started and waits for the ones running a chunk.
