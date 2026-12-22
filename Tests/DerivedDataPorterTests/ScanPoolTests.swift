@@ -24,16 +24,16 @@ struct ScanPoolTests {
         }
     }
 
-    @Test("A relocation's helpers run on the performance cores; background work does not")
+    @Test("Helpers take the caller's QoS; background work always runs at utility")
     func helperQoS() {
         // A relocation's helpers take the caller's QoS.
         #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_USER_INITIATED) == .userInitiated)
         #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_BACKGROUND) == .background)
         #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_UTILITY) == .utility)
         #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_UNSPECIFIED) == .default)
-        // Background work never runs above utility.
+        // Background work runs at utility, never above or below it.
         #expect(ScanPool.Priority.background.helperQoS(caller: QOS_CLASS_USER_INITIATED) == .utility)
-        #expect(ScanPool.Priority.background.helperQoS(caller: QOS_CLASS_BACKGROUND) == .background)
+        #expect(ScanPool.Priority.background.helperQoS(caller: QOS_CLASS_BACKGROUND) == .utility)
     }
 
     @Test(

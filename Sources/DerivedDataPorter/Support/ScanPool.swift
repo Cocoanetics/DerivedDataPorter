@@ -1,6 +1,6 @@
 import Foundation
 
-/// All relocations in a host process share these utility workers. Chunking keeps a large tree
+/// All relocations in a host process share these workers. Chunking keeps a large tree
 /// from creating one operation per file, while leaving cores available to compilers.
 ///
 /// The calling thread works through the chunks itself, and helpers only join while a worker is
@@ -22,12 +22,21 @@ enum ScanPool {
         /// cores: relocating an 11 GB SwiftPM build on a Mac Studio took about three times as long
         /// as at user-initiated QoS (files 53 s instead of 12 s), whatever the caller wanted.
         /// A process that runs relocations alongside compilers can run them at background QoS.
-        /// Background jobs (index preparation) never run above utility.
+        ///
+        /// All jobs in a process share one limit of places, and a job waiting for a place does not
+        /// raise the QoS of the threads holding them. So when callers at different QoS relocate at
+        /// the same time, the slowest one sets the pace: a user-initiated relocation may wait for
+        /// chunks that helpers of a background-QoS relocation run under heavy throttling.
+        ///
+        /// Background jobs (index preparation) always run at utility, whatever the caller's QoS:
+        /// never above it, so they yield to relocations, and never below it, so a relocation that
+        /// waits for the places they hold is not held up by throttled threads.
         func helperQoS(caller: qos_class_t = qos_class_self()) -> DispatchQoS.QoSClass {
-            let own = DispatchQoS.QoSClass(rawValue: caller) ?? .default
             switch self {
-            case .foreground: return own == .unspecified ? .default : own
-            case .background: return [.background, .utility].contains(own) ? own : .utility
+            case .foreground:
+                let own = DispatchQoS.QoSClass(rawValue: caller) ?? .default
+                return own == .unspecified ? .default : own
+            case .background: return .utility
             }
         }
     }
