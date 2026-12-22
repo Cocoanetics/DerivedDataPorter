@@ -34,10 +34,14 @@ enum ScanPool {
 
     static let workerCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
     private static let chunkSize = 128
-    private static let workers = Workers(limit: workerCount)
+    /// The places every relocation of the process shares.
+    static let shared = Workers(limit: workerCount)
 
+    /// Runs `body` for each index, on up to as many threads as `workers` has places. Tests pass
+    /// places of their own, so that what they measure is not shared with other tests.
     static func perform(
-        iterations: Int, priority: Priority = .foreground, body: @escaping @Sendable (Int) -> Void
+        iterations: Int, priority: Priority = .foreground, workers: Workers = shared,
+        body: @escaping @Sendable (Int) -> Void
     ) {
         let chunks = (iterations + chunkSize - 1) / chunkSize
         // Work started from a chunk already counts against the limit.
@@ -48,7 +52,7 @@ enum ScanPool {
         if priority == .foreground { workers.beginForeground() }
         defer { if priority == .foreground { workers.endForeground() } }
         let job = Job(iterations: iterations, chunks: chunks, priority: priority, body: body)
-        for _ in 0..<min(workerCount, chunks) - 1 {
+        for _ in 0..<min(workers.limit, chunks) - 1 {
             DispatchQueue.global(qos: priority.helperQoS).async { job.help(workers) }
         }
         while workers.acquire(for: priority, waiting: true) {
@@ -59,10 +63,10 @@ enum ScanPool {
     }
 
     /// Places for workers across all jobs.
-    private final class Workers: @unchecked Sendable {
+    final class Workers: @unchecked Sendable {
         private static let key = "DerivedDataPorter.ScanPool.working"
         private let condition = NSCondition()
-        private let limit: Int
+        let limit: Int
         private var busy = 0
         private var busyInBackground = 0
         private var foreground = 0
