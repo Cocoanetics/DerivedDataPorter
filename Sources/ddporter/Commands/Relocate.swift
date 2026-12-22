@@ -80,6 +80,16 @@ struct Relocate: ParsableCommand {
     @Flag(help: "Print each step's progress on standard error, one JSON object a line.")
     var progressJson = false
 
+    @Option(help: "Use at most this many scan workers, the calling thread included.")
+    var maxWorkers: Int?
+
+    @Flag(
+        help: """
+            Read changes to the running relocation from standard input, one a line: `max-workers <n>` \
+            sets the worker cap, `raise user-initiated` (or another QoS class) raises the QoS.
+            """)
+    var controlStdin = false
+
     func validate() throws {
         if prepareIndexOnly && scanIndex == nil {
             throw ValidationError("--prepare-index-only requires --scan-index.")
@@ -111,11 +121,14 @@ struct Relocate: ParsableCommand {
             return
         }
         let progress = ProgressLines(isEnabled: progressJson)
+        let priority = RelocationPriority(maximumWorkers: maxWorkers)
+        if controlStdin { PriorityControl.listen(changing: priority) }
         let report: Relocation.Report
         do {
             report = try termination.cancellable {
                 try relocation.run(
-                    indexAt: indexURL, isCancelled: { termination.isRequested }, progress: progress.write)
+                    indexAt: indexURL, priority: priority, isCancelled: { termination.isRequested },
+                    progress: progress.write)
             }
         } catch is CancellationError {
             throw ExitCode(Termination.exitCode)

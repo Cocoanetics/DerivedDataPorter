@@ -170,6 +170,31 @@ struct CommandLineTests {
         }
     }
 
+    @Test("relocate takes a worker cap, and changes to it and its QoS on standard input")
+    func relocateControlled() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tool)
+            process.arguments = [
+                "relocate", "--from-worktree", world.old, "--to-worktree", world.new, "--from-scratch-path",
+                world.oldBuild, "--to-scratch-path", world.newBuild, "--json", "--max-workers", "1",
+                "--control-stdin",
+            ]
+            let input = Pipe()
+            process.standardInput = input
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            input.fileHandleForWriting.write(Data("max-workers 2\nraise user-initiated\nunknown line\n".utf8))
+            try input.fileHandleForWriting.close()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            #expect(exists(world.newBuild))
+        }
+    }
+
     @Test("relocate stops after SIGTERM and ends with 143")
     func relocateTerminated() throws {
         try withScratchFolder { root in

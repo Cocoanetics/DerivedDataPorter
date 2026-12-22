@@ -83,6 +83,8 @@ deprecated `--build-system native` is not supported.
 | `--verify-all` | With `--scan-index`, still read every patched file in full when checking for leftover paths |
 | `--json` | Print the report as one JSON object on standard output (`version`, `isComplete`, `leftovers`, the durations and `steps`, `scannedBytes`, `patchedFiles`, `indexedFiles`, `recordedFiles`, `notes`, `summary`); also with `--prepare-index-only` |
 | `--progress-json` | Print each step's progress on standard error, one `{"step","done","total"}` object a line |
+| `--max-workers <n>` | Use at most this many scan workers, the calling thread included |
+| `--control-stdin` | Read changes while the relocation runs from standard input, one a line: `max-workers <n>`, or `raise <qos>` with `utility`, `default`, `user-initiated` or `user-interactive` |
 
 `relocate` exits with 0 when no file mentions an old path any more, 2 when some still do (the
 report's `leftovers`), 1 after an error and 143 after SIGTERM. SIGTERM stops the relocation
