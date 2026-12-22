@@ -79,7 +79,8 @@ enum Relocator {
     ///
     /// With `index`, written for `sourceRoot` of which `root` is a clone, a file that is as it was
     /// indexed is opened only if the index found something in it, and only the recorded places in
-    /// it are looked at. The others are scanned in full.
+    /// it are looked at. The others are scanned in full. An index already `validated(against:)`
+    /// `sourceRoot` after the clone was taken is not checked against it again.
     ///
     /// `renewingSignedCode` is for a folder that is not a fresh clone: its programs and libraries
     /// may have been run, and then they are replaced by patched clones instead of written to.
@@ -101,10 +102,13 @@ enum Relocator {
     ) -> PatchedTree {
         let listing = listing ?? TreeListing(root: root)
         let files = listing.files
+        let listedStamps = listing.stamps
         let hashes = mapping.hashes
         let patterns = mapping.bytePatterns
         let packed = PackedStrings.patterns(for: mapping.pairs.filter { $0.old != $0.new })
-        let scanIndex = index.flatMap { $0.supports(patterns + hashes.patterns) ? $0 : nil }
+        let scanIndex = index.flatMap { index in
+            sourceRoot.flatMap { index.supports(patterns + hashes.patterns) ? index.validated(against: $0) : nil }
+        }
         let reach = (patterns.map(\.new.count) + hashes.patterns.map(\.new.count)).max() ?? 0
         let job = FileJob(
             patterns: patterns, hashes: hashes, packed: packed,
@@ -134,9 +138,10 @@ enum Relocator {
                 {
                     return
                 }
-                let known = sourceRoot.flatMap {
-                    scanIndex?.entry(for: files[index], clonedAs: file, root: root, sourceRoot: $0)
-                }
+                // The walk that listed the file learnt its state; a renamed one has another now.
+                let known = scanIndex?.entry(
+                    for: files[index], clonedAs: file, root: root,
+                    cloned: file == files[index] ? listedStamps[index] : nil)
                 switch try job.patch(file, known: known) {
                 case .untouched(let stamp): if file == files[index] { stamps.set(index, stamp) }
                 case .recorded(let patch): recorded.set(index, patch)
@@ -331,27 +336,32 @@ enum Relocator {
     /// records the modification time of directories that are task outputs (bundles, `.storyboardc`,
     /// frameworks). Gives each directory the time it has in the original; returns how many changed.
     /// `listing` lists `newRoot` as it is now; without it the tree is walked.
+    ///
+    /// The directories are done in any order and on several threads at once: setting the times of
+    /// a directory changes nothing in the one that holds it.
     static func restoreDirectoryTimes(
-        from oldRoot: String, to newRoot: String, mapping: PathMapping, listing: TreeListing? = nil
+        from oldRoot: String, to newRoot: String, mapping: PathMapping, listing: TreeListing? = nil,
+        scheduling: RelocationPriority? = nil
     ) -> Int {
-        var restored = 0
+        let tally = Tally()
         let directories = (listing ?? TreeListing(root: newRoot)).directories
-        for directory in directories.sorted(by: { $0.count > $1.count }) {
+        ScanPool.perform(iterations: directories.count, scheduling: scheduling) { index in
+            let directory = directories[index]
             // A directory may itself have been renamed, so its old path is derived, not assumed.
             let oldPath = mapping.reversing(in: directory)
             var oldInfo = stat(), newInfo = stat()
             guard oldPath.hasPrefix(oldRoot), lstat(oldPath, &oldInfo) == 0, lstat(directory, &newInfo) == 0,
                 oldInfo.st_mode & S_IFMT == S_IFDIR
-            else { continue }
+            else { return }
             if oldInfo.st_mtimespec.tv_sec == newInfo.st_mtimespec.tv_sec,
                 oldInfo.st_mtimespec.tv_nsec == newInfo.st_mtimespec.tv_nsec
             {
-                continue
+                return
             }
             var times = [newInfo.st_atimespec, oldInfo.st_mtimespec]
-            if utimensat(AT_FDCWD, directory, &times, 0) == 0 { restored += 1 }
+            if utimensat(AT_FDCWD, directory, &times, 0) == 0 { tally.add("restored") }
         }
-        return restored
+        return tally["restored"]
     }
 
     /// Gives every file in the new worktree that is byte-identical to its counterpart in the old
