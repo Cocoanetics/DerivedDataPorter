@@ -206,6 +206,15 @@ many of them are done. `otherFolders:` takes the pairs of
 `--from-other` and `--to-other`. `BuildFolder.files(in:mentioning:)` is the `check` command,
 `BuildFolder.xcodeFolderSuffix(forPath:)` the `xcode-suffix` command.
 
+For a relocation whose urgency changes, create a fresh `RelocationPriority(qos: .background,
+maximumWorkers: 2)` and pass it to `run(priority:)`. Another thread can call
+`priority.raise(to: .userInitiated)` or set `priority.maximumWorkers` while the run is active.
+QoS only rises; the worker cap can rise or fall, includes the calling thread, and uses the
+shared limit when nil. Changes apply before new chunks; chunks already running finish first.
+The handle ignores changes after the run returns or throws, and the calling thread's original
+QoS is restored. Without a handle, helpers keep taking the caller's QoS and sharing the existing
+process-wide worker limit.
+
 ## Documentation
 
 | | |

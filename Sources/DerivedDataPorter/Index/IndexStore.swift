@@ -22,7 +22,9 @@ enum IndexStoreRelocator {
     /// Removes the caches that cannot be patched and are rebuilt on demand. Run this before the
     /// files are patched, so that no time is spent on what is thrown away. What is removed is
     /// taken out of `listing`, which lists `root` otherwise.
-    static func dropCaches(root: String, mapping: PathMapping, listing: TreeListing? = nil) -> Outcome {
+    static func dropCaches(
+        root: String, mapping: PathMapping, listing: TreeListing? = nil, scheduling: RelocationPriority? = nil
+    ) -> Outcome {
         var outcome = Outcome()
         let listing = listing ?? TreeListing(root: root)
         // IndexStoreDB keys its LMDB tables by hashes of paths. It is a cache over the store and is
@@ -59,7 +61,7 @@ enum IndexStoreRelocator {
                 && !caches.isDisjoint(with: file.dropFirst(root.count).split(separator: "/"))
         }
         let unaffected = Slots<Bool>(count: cached.count)
-        ScanPool.perform(iterations: cached.count) { index in
+        ScanPool.perform(iterations: cached.count, scheduling: scheduling) { index in
             guard cached[index].hasSuffix(".swiftmodule") else { return }
             let found = try? FilePatcher.matches(of: mapping.patterns, hashes: mapping.hashes, inFileAt: cached[index])
             if found?.isEmpty == true { unaffected.set(index, true) }
@@ -94,6 +96,7 @@ enum IndexStoreRelocator {
     /// begun keep their names.
     static func relocate(
         root: String, mapping: PathMapping, outcome: Outcome = Outcome(), listing: TreeListing? = nil,
+        scheduling: RelocationPriority? = nil,
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) -> Outcome {
         var outcome = outcome
@@ -112,7 +115,7 @@ enum IndexStoreRelocator {
         // Reading the units and hashing their paths is what takes the time, and it changes nothing:
         // it is done for all of them at once, and the renames one after the other.
         let found = Slots<Found>(count: units.count)
-        ScanPool.perform(iterations: units.count) { index in
+        ScanPool.perform(iterations: units.count, scheduling: scheduling) { index in
             guard !isCancelled() else { return }
             found.set(index, output(of: units[index].name, in: units[index].directory, mapping: mapping))
         }

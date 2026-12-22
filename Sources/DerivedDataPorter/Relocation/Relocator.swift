@@ -106,7 +106,7 @@ enum Relocator {
         let recorded = Slots<RecordedPatch>(count: files.count)
         let counter = Monitor.Counter("files", total: files.count, monitor: monitor)
         let renames = Slots<String>(count: files.count)
-        ScanPool.perform(iterations: files.count) { index in
+        ScanPool.perform(iterations: files.count, scheduling: monitor.scheduling) { index in
             guard counter.begin() else { return }
             defer { counter.advance() }
             do {
@@ -273,7 +273,7 @@ enum Relocator {
         let tally = Tally()
         let check = RecordedCheck(patterns: patterns, packed: packed, packedHitsHold: packedHitsHold)
         let counter = Monitor.Counter("leftovers", total: files.count, monitor: monitor)
-        ScanPool.perform(iterations: files.count) { index in
+        ScanPool.perform(iterations: files.count, scheduling: monitor.scheduling) { index in
             guard counter.begin() else { return }
             defer { counter.advance() }
             let file = files[index]
@@ -330,7 +330,7 @@ enum Relocator {
         let listing = TreeListing(root: newRoot, skipping: [".git", ".build", "DerivedData", ".worktrees"])
         let files = listing.files
         let counter = Monitor.Counter("source times", total: files.count, monitor: monitor)
-        ScanPool.perform(iterations: files.count) { index in
+        ScanPool.perform(iterations: files.count, scheduling: monitor.scheduling) { index in
             guard counter.begin() else { return }
             defer { counter.advance() }
             let newPath = files[index]

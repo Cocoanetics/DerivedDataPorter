@@ -67,8 +67,9 @@ enum ModuleRelocator {
     ///   - isCancelled: Asked before each compiler run and between the parts. Once it is true, no
     ///     further compiler runs, no module is placed and the outcome is incomplete.
     static func relocate(
-        buildData: [String], root: String, oldPath: @Sendable (String) -> String, listing: TreeListing? = nil,
-        isCancelled: @Sendable () -> Bool = { false }
+        buildData: [String], root: String, oldPath: @escaping @Sendable (String) -> String, listing: TreeListing? = nil,
+        scheduling: RelocationPriority? = nil,
+        isCancelled: @escaping @Sendable () -> Bool = { false }
     ) -> Outcome {
         var outcome = Outcome()
         func skip(_ reason: String, _ target: Target) { outcome.skipped[reason, default: []].append(target.name) }
@@ -90,7 +91,7 @@ enum ModuleRelocator {
                 targets.forEach { skip("no build database", $0) }
                 continue
             }
-            let uses = uses(of: targets, root: root)
+            let uses = uses(of: targets, root: root, scheduling: scheduling)
             outcome.dependencies += uses.filter { $0 == .none }.count
             for (target, use) in zip(targets, uses) where use != .none {
                 wanted.append((builds.count, target, use == .imported))
@@ -118,7 +119,7 @@ enum ModuleRelocator {
         let searchPaths = builds.map { $0.isSwiftBuild ? launched : [:] }
 
         let planned = Slots<Planned>(count: items.count)
-        DispatchQueue.concurrentPerform(iterations: items.count) { index in
+        ScanPool.concurrentPerform(iterations: items.count, scheduling: scheduling) { index in
             guard !isCancelled() else { return }
             let item = items[index]
             planned.set(
@@ -166,7 +167,7 @@ enum ModuleRelocator {
 
         // 3. The modules, emitted while every module they import is still the one of the old build.
         let emitted = Slots<Emitted>(count: plans.count)
-        DispatchQueue.concurrentPerform(iterations: plans.count) { index in
+        ScanPool.concurrentPerform(iterations: plans.count, scheduling: scheduling) { index in
             guard !isCancelled() else { return }
             let (build, plan) = plans[index]
             guard !plan.renames.contains(where: { missing.contains($0.new) }) else {
@@ -287,9 +288,11 @@ extension ModuleRelocator {
 
     /// The step is about the first edit of a source file. It leaves out the targets nobody edits,
     /// and emits no module that nothing is compiled against.
-    private static func uses(of targets: [Target], root: String) -> [Use] {
+    private static func uses(
+        of targets: [Target], root: String, scheduling: RelocationPriority?
+    ) -> [Use] {
         let facts = Slots<(imports: Set<String>, isEdited: Bool)>(count: targets.count)
-        DispatchQueue.concurrentPerform(iterations: targets.count) { index in
+        ScanPool.concurrentPerform(iterations: targets.count, scheduling: scheduling) { index in
             let target = targets[index]
             // The checkouts of dependencies are part of the build folder, and nobody edits them there.
             facts.set(index, (target.imports, target.sources.contains { !$0.hasPrefix(root + "/") }))

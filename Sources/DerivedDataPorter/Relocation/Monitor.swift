@@ -5,6 +5,8 @@ struct Monitor: Sendable {
     let isCancelled: @Sendable () -> Bool
     let progress: @Sendable (_ step: String, _ completed: Int, _ total: Int?) -> Void
 
+    var scheduling: RelocationPriority?
+
     static let none = Monitor(isCancelled: { false }, progress: { _, _, _ in })
 
     func checkCancellation() throws {

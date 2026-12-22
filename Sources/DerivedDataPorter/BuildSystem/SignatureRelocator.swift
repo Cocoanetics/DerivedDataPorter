@@ -16,7 +16,9 @@ enum SignatureRelocator {
     }
 
     /// `buildData` is the already patched `XCBuildData` directory.
-    static func relocate(buildData: String, mapping: PathMapping) throws -> Outcome {
+    static func relocate(
+        buildData: String, mapping: PathMapping, scheduling: RelocationPriority? = nil
+    ) throws -> Outcome {
         let databasePath = buildData + "/build.db"
         guard FileManager.default.fileExists(atPath: databasePath) else { return Outcome() }
         var info = stat()
@@ -47,7 +49,7 @@ enum SignatureRelocator {
             // where the first command of a rule that explains its signature wins.
             let known = updates
             let computed = Slots<UInt64>(count: new.commands.count)
-            ScanPool.perform(iterations: new.commands.count) { index in
+            ScanPool.perform(iterations: new.commands.count, scheduling: scheduling) { index in
                 let newCommand = new.commands[index]
                 let key = "C" + newCommand.name
                 guard let actual = stored[key], known[key] == nil else { return }
@@ -67,7 +69,7 @@ enum SignatureRelocator {
             }
             let nodes = stored.filter { $0.key.hasPrefix("N") && updates[$0.key] == nil }.map { $0 }
             let renewed = Slots<UInt64>(count: nodes.count)
-            ScanPool.perform(iterations: nodes.count) { index in
+            ScanPool.perform(iterations: nodes.count, scheduling: scheduling) { index in
                 let (key, actual) = nodes[index]
                 let name = String(key.dropFirst())
                 guard actual == old.nodeSignature(mapping.reversing(in: name)) else { return }

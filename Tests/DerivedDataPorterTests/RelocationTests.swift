@@ -448,6 +448,51 @@ struct RelocationTests {
         }
     }
 
+    @Test("A run retains a raise between phases, restores caller QoS, and finishes its handle")
+    func finishesPriority() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let thread = Thread {
+                defer { continuation.resume() }
+                do {
+                    try Self.checkFinishedPriority()
+                } catch {
+                    Issue.record(error)
+                }
+            }
+            thread.qualityOfService = .background
+            thread.start()
+        }
+    }
+
+    private static func checkFinishedPriority() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            let priority = RelocationPriority(qos: .background, maximumWorkers: 1)
+            let original = qos_class_self()
+            let report = try world.relocation().run(
+                priority: priority,
+                progress: { step, _, _ in
+                    if step == "files" { priority.raise(to: .userInitiated) }
+                    if step == "source times" {
+                        #expect(qos_class_self() == QOS_CLASS_USER_INITIATED)
+                    }
+                })
+            #expect(report.isComplete)
+            #expect(qos_class_self() == original)
+            priority.raise(to: .userInteractive)
+            #expect(priority.qos == .userInitiated)
+
+            let cancelled = RelocationPriority(qos: .background)
+            #expect(throws: CancellationError.self) {
+                try world.relocation().run(priority: cancelled, isCancelled: { true })
+            }
+            cancelled.raise(to: .userInitiated)
+            #expect(cancelled.qos == .background)
+            #expect(qos_class_self() == original)
+        }
+    }
+
     @Test("A cancelled relocation stops before the files it has not begun and throws")
     func cancels() throws {
         try withScratchFolder { root in
