@@ -176,7 +176,6 @@ enum ScanPool {
         private let priority: Priority
         private let scheduling: RelocationPriority?
         private let chunkSize: Int
-        private var active = 0
         private var submitted: [UInt32: Int] = [:]
         private let body: @Sendable (Int) -> Void
         private var next = 0
@@ -195,42 +194,30 @@ enum ScanPool {
             self.chunkSize = chunkSize
         }
 
-        /// The caller waits for this job while holding no shared worker place. A chunk may
-        /// still be taken by a helper before the caller acquires one, so runNextChunk rechecks.
+        /// The caller waits for a place of its relocation while holding no shared worker place. A
+        /// chunk or the place may still be taken by another thread before the caller acquires one,
+        /// so runNextChunk rechecks.
         func waitForCapacity() -> Bool {
-            condition.lock()
-            defer { condition.unlock() }
-            while let scheduling, active >= (scheduling.maximumWorkers ?? Int.max), next < chunks {
-                condition.wait()
-            }
-            return next < chunks
+            scheduling?.waitForPlace()
+            return hasChunksLeft
         }
 
         /// Runs one chunk without waiting; false when exhausted, capped or at stale helper QoS.
+        /// The cap counts the threads of the whole relocation, see `RelocationPriority`.
         func runNextChunk(helperQoS: DispatchQoS.QoSClass? = nil) -> Bool {
-            condition.lock()
+            var place = RelocationPriority.Place.held
             if let scheduling {
-                if active >= (scheduling.maximumWorkers ?? Int.max)
-                    || (helperQoS != nil && helperQoS != scheduling.qos)
-                {
-                    condition.unlock()
-                    return false
-                }
+                if let helperQoS, helperQoS != scheduling.qos { return false }
+                place = scheduling.enter()
+                guard place != .refused else { return false }
                 if helperQoS == nil { scheduling.applyToCaller() }
             }
+            defer { if place == .taken { scheduling?.leave() } }
+            condition.lock()
             let chunk = next
-            if chunk < chunks {
-                next += 1
-                active += 1
-            }
+            if chunk < chunks { next += 1 }
             condition.unlock()
             guard chunk < chunks else { return false }
-            defer {
-                condition.lock()
-                active -= 1
-                condition.broadcast()
-                condition.unlock()
-            }
             let start = chunk * chunkSize
             for index in start..<min(start + chunkSize, iterations) { body(index) }
             return true
