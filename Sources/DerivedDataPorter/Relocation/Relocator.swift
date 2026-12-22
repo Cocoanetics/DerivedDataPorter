@@ -175,7 +175,8 @@ enum Relocator {
         enum Outcome {
             /// Nothing to replace, with the file's state then.
             case untouched(FileStamp)
-            /// Patched at the places a seed index recorded, which the final check looks at.
+            /// Patched at the places a seed index recorded, or scanned in full and patched, with
+            /// the places the scan passed; the final check looks only there.
             case recorded(RecordedPatch)
             case done
         }
@@ -286,11 +287,15 @@ enum Relocator {
     /// are not read.
     ///
     /// A file from `recorded` that is still as `patchTree` left it is looked at only around the
-    /// places the seed index recorded, and around the replacements written there, which reach
-    /// `reach` bytes. Pass those only if each of `patterns` begins with a recorded pattern, so
-    /// that it cannot occur anywhere else; and pass `packedHitsHold` only if the index recorded
-    /// what each of `packed` is searched by. One that `patchTree` already checked with the same
-    /// `patterns`, `packed` and `packedHitsHold` is not read again.
+    /// places its entry holds, and around the replacements written there, which reach `reach`
+    /// bytes. Those are the places a seed index recorded, or for an `isScanned` entry the places
+    /// where the scan that patched the file passed a beginning of the patterns it replaced. Pass
+    /// them only if each of `patterns` begins with such a pattern, one the index recorded or one
+    /// the scan searched for, so that it cannot occur anywhere else: `patchTree` records an entry
+    /// only where that holds for the check it was given. Pass `packedHitsHold` only if the index
+    /// recorded what each of `packed` is searched by; for an `isScanned` entry it is ignored and
+    /// the packed paths are searched for in full. One that `patchTree` already checked with the
+    /// same `patterns`, `packed` and `packedHitsHold` is not read again.
     static func leftovers(
         at root: String, patterns: [BytePattern], packed: [PackedStrings.Pattern] = [],
         untouched: [String: FileStamp] = [:], recorded: [String: RecordedPatch] = [:], reach: Int = 0,
