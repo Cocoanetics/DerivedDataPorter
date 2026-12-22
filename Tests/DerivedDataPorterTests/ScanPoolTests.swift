@@ -172,6 +172,108 @@ struct ScanPoolTests {
         #expect(seen.laterPeak == 1)
     }
 
+    @Test("Queued background helpers cannot block replacements at raised QoS")
+    func raisesBeforeHelpersStart() {
+        final class Queued: @unchecked Sendable {
+            let lock = NSLock()
+            var background: [@Sendable () -> Void] = []
+            var helperRan = false
+            var completed = 0
+        }
+        let queued = Queued()
+        let helperStarted = DispatchGroup()
+        helperStarted.enter()
+        let pool = ScanPool.Workers(limit: 2) { qos, body in
+            if qos == .background {
+                queued.lock.withLock { queued.background.append(body) }
+            } else {
+                let thread = Thread(block: body)
+                thread.qualityOfService = .userInitiated
+                thread.start()
+            }
+        }
+        let priority = RelocationPriority(qos: .background)
+        let done = DispatchGroup()
+        onOwnThread(group: done, qos: .background) {
+            var identifier: UInt64 = 0
+            pthread_threadid_np(nil, &identifier)
+            let caller = identifier
+            ScanPool.perform(iterations: 128 * 4, workers: pool, scheduling: priority) { index in
+                var current: UInt64 = 0
+                pthread_threadid_np(nil, &current)
+                if current != caller {
+                    #expect(qos_class_self() == QOS_CLASS_USER_INITIATED)
+                    queued.lock.withLock {
+                        if !queued.helperRan {
+                            queued.helperRan = true
+                            helperStarted.leave()
+                        }
+                    }
+                } else if index == 128 {
+                    #expect(helperStarted.wait(timeout: .now() + 2) == .success)
+                }
+                queued.lock.withLock { queued.completed += 1 }
+                if index == 0 { priority.raise(to: .userInitiated) }
+            }
+        }
+        done.wait()
+        #expect(queued.helperRan)
+        #expect(queued.completed == 128 * 4)
+        // None of the stale blocks has started. Run them after closure too: they must do no work.
+        let stale = queued.lock.withLock { queued.background }
+        #expect(stale.count == 1)
+        for body in stale { body() }
+        #expect(queued.completed == 128 * 4)
+    }
+
+    @Test("A caller waiting for its cap leaves shared places for another job")
+    func cappedCallerLeavesSharedPlace() {
+        let pool = ScanPool.Workers(limit: 2)
+        let priority = RelocationPriority(qos: .userInitiated, maximumWorkers: 2)
+        let callerStarted = DispatchSemaphore(value: 0)
+        let helperStarted = DispatchSemaphore(value: 0)
+        let releaseCaller = DispatchSemaphore(value: 0)
+        let releaseHelper = DispatchSemaphore(value: 0)
+        let callerFinishedChunk = DispatchSemaphore(value: 0)
+        let done = DispatchGroup()
+        onOwnThread(group: done, qos: .userInitiated) {
+            var identifier: UInt64 = 0
+            pthread_threadid_np(nil, &identifier)
+            let caller = identifier
+            ScanPool.perform(iterations: 128 * 4, workers: pool, scheduling: priority) { index in
+                var current: UInt64 = 0
+                pthread_threadid_np(nil, &current)
+                if index.isMultiple(of: 128) {
+                    if current == caller {
+                        callerStarted.signal()
+                        releaseCaller.wait()
+                    } else {
+                        helperStarted.signal()
+                        releaseHelper.wait()
+                    }
+                }
+                if current == caller, index % 128 == 127 { callerFinishedChunk.signal() }
+            }
+        }
+        #expect(callerStarted.wait(timeout: .now() + 5) == .success)
+        #expect(helperStarted.wait(timeout: .now() + 5) == .success)
+        priority.maximumWorkers = 1
+        releaseCaller.signal()
+        #expect(callerFinishedChunk.wait(timeout: .now() + 5) == .success)
+        // Keep the helper's chunk open while the caller reaches its next capacity check.
+        Thread.sleep(forTimeInterval: 0.1)
+        let other = DispatchGroup()
+        onOwnThread(group: other) { ScanPool.perform(iterations: 1, workers: pool) { _ in } }
+        #expect(other.wait(timeout: .now() + 2) == .success)
+        // Release all remaining chunks even if an expectation above failed.
+        for _ in 0..<4 {
+            releaseCaller.signal()
+            releaseHelper.signal()
+        }
+        done.wait()
+        other.wait()
+    }
+
     @Test("Priority only rises and a finished handle ignores changes")
     func priorityOnlyRises() {
         let priority = RelocationPriority(qos: .userInitiated, maximumWorkers: 2)

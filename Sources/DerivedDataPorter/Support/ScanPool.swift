@@ -72,14 +72,16 @@ enum ScanPool {
         for _ in 0..<(scheduling == nil ? min(workers.limit, chunks) - 1 : 0) {
             DispatchQueue.global(qos: helperQoS).async { job.help(workers) }
         }
-        while true {
+        while job.waitForCapacity() {
             if let scheduling {
                 scheduling.applyToCaller()
                 job.addHelpers(workers)
             }
             guard workers.acquire(for: priority, waiting: true) else { break }
             defer { workers.release(for: priority) }
-            guard job.runNextChunk() else { break }
+            // Capacity may have changed while acquiring the shared place. Retry without
+            // holding it if another worker took the last place allowed to this job.
+            _ = job.runNextChunk()
         }
         job.close()
     }
@@ -104,7 +106,18 @@ enum ScanPool {
         private var busyInBackground = 0
         private var foreground = 0
 
-        init(limit: Int) { self.limit = limit }
+        /// Enqueues without waiting for the helper to start. Tests can hold queued work here.
+        let enqueue: @Sendable (DispatchQoS.QoSClass, @escaping @Sendable () -> Void) -> Void
+
+        init(
+            limit: Int,
+            enqueue: @escaping @Sendable (DispatchQoS.QoSClass, @escaping @Sendable () -> Void) -> Void = { qos, body in
+                DispatchQueue.global(qos: qos).async(execute: body)
+            }
+        ) {
+            self.limit = limit
+            self.enqueue = enqueue
+        }
 
         static var isWorking: Bool { Thread.current.threadDictionary[key] != nil }
 
@@ -164,7 +177,7 @@ enum ScanPool {
         private let scheduling: RelocationPriority?
         private let chunkSize: Int
         private var active = 0
-        private var submitted = 0
+        private var submitted: [UInt32: Int] = [:]
         private let body: @Sendable (Int) -> Void
         private var next = 0
         private var helping = 0
@@ -182,13 +195,21 @@ enum ScanPool {
             self.chunkSize = chunkSize
         }
 
-        /// Runs one chunk; false once every chunk has been taken.
+        /// The caller waits for this job while holding no shared worker place. A chunk may
+        /// still be taken by a helper before the caller acquires one, so runNextChunk rechecks.
+        func waitForCapacity() -> Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            while let scheduling, active >= (scheduling.maximumWorkers ?? Int.max), next < chunks {
+                condition.wait()
+            }
+            return next < chunks
+        }
+
+        /// Runs one chunk without waiting; false when exhausted, capped or at stale helper QoS.
         func runNextChunk(helperQoS: DispatchQoS.QoSClass? = nil) -> Bool {
             condition.lock()
             if let scheduling {
-                while active >= (scheduling.maximumWorkers ?? Int.max), helperQoS == nil, next < chunks {
-                    condition.wait()
-                }
                 if active >= (scheduling.maximumWorkers ?? Int.max)
                     || (helperQoS != nil && helperQoS != scheduling.qos)
                 {
@@ -228,9 +249,12 @@ enum ScanPool {
             defer { condition.unlock() }
             let wanted = min(workers.limit, scheduling.maximumWorkers ?? workers.limit, chunks - next)
             let qos = scheduling.qos
-            while !isClosed, submitted + helping < wanted - 1 {
-                submitted += 1
-                DispatchQueue.global(qos: qos).async { self.help(workers, qos: qos) }
+            let key = qos.rawValue.rawValue
+            // Blocks at an older QoS may remain queued indefinitely. They cannot reserve
+            // places for the current QoS and will be turned away when they eventually start.
+            while !isClosed, submitted[key, default: 0] + helping < wanted - 1 {
+                submitted[key, default: 0] += 1
+                workers.enqueue(qos) { self.help(workers, qos: qos) }
             }
         }
 
@@ -238,8 +262,8 @@ enum ScanPool {
         /// is free or bound to come to its job (see `Workers.acquire`).
         func help(_ workers: Workers, qos: DispatchQoS.QoSClass? = nil) {
             condition.lock()
-            if qos != nil { submitted -= 1 }
-            guard !isClosed else {
+            if let qos { submitted[qos.rawValue.rawValue, default: 0] -= 1 }
+            guard !isClosed, qos == nil || qos == scheduling?.qos else {
                 condition.unlock()
                 return
             }
