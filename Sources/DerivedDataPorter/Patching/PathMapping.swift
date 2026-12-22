@@ -101,6 +101,19 @@ struct BytePattern: Sendable {
         let (from, to) = reversed ? (new, old) : (old, new)
         return bytes.replaceOccurrences(of: from, with: to) { accepts($0, at: $1, reversed: reversed) }
     }
+
+    /// The same pattern in storage of its own. Each copy of a pattern counts its use of the
+    /// pattern's arrays, atomically: threads that copy the same pattern for each of millions of
+    /// matches wait on each other for those counts, and copies of this one count elsewhere.
+    func unshared() -> BytePattern {
+        var context = context
+        if case .relativePath(let beginnings, let folders) = context {
+            context = .relativePath(after: beginnings.map { $0 }, inside: folders.map { $0 })
+        }
+        return BytePattern(
+            old: old.withUnsafeBufferPointer(Array.init), new: new.withUnsafeBufferPointer(Array.init),
+            context: context, siblings: Siblings(ofOld: siblings.ofOld.map { $0 }, ofNew: siblings.ofNew.map { $0 }))
+    }
 }
 
 extension PathMapping {
