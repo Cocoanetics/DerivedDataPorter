@@ -87,6 +87,129 @@ struct CommandLineTests {
         }
     }
 
+    @Test("relocate --json prints the report as one object, with progress lines on standard error")
+    func relocateJSON() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            let result = try output(
+                of: tool,
+                [
+                    "relocate", "--from-worktree", world.old, "--to-worktree", world.new, "--from-scratch-path",
+                    world.oldBuild, "--to-scratch-path", world.newBuild, "--json", "--progress-json",
+                ])
+            #expect(result.status == 0, "\(result.errors)")
+            #expect(result.output.split(separator: "\n").count == 1)
+            let report = try #require(
+                try JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+            #expect(report["version"] is String)
+            #expect(report["isComplete"] as? Bool == true)
+            #expect(report["leftovers"] as? [String] == [])
+            #expect((report["patchedFiles"] as? Int ?? 0) > 0)
+            #expect((report["scannedBytes"] as? Int ?? 0) > 0)
+            #expect(report["indexedFiles"] as? Int == 0)
+            #expect(report["totalDuration"] is Double)
+            let steps = try #require(report["steps"] as? [[String: Any]])
+            #expect(!steps.isEmpty)
+            #expect(steps.allSatisfy { $0["step"] is String && $0["duration"] is Double })
+            #expect(report["cloneDuration"] is Double)
+            #expect((report["summary"] as? String)?.contains("leftovers    0 files still mention") == true)
+
+            let lines = result.errors.split(separator: "\n").compactMap {
+                try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+            }
+            #expect(!lines.isEmpty)
+            #expect(lines.count == result.errors.split(separator: "\n").count, "\(result.errors)")
+            #expect(lines.first?["step"] as? String == "clone")
+            #expect(lines.contains { $0["total"] is Int && $0["done"] is Int })
+        }
+    }
+
+    @Test("relocate --prepare-index-only --json prints one object")
+    func prepareIndexJSON() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            let index = root + "/seed.index"
+            let result = try output(
+                of: tool,
+                [
+                    "relocate", "--from-worktree", world.old, "--to-worktree", world.new, "--from-scratch-path",
+                    world.oldBuild, "--to-scratch-path", world.newBuild, "--scan-index", index,
+                    "--prepare-index-only", "--json",
+                ])
+            #expect(result.status == 0, "\(result.errors)")
+            let report = try #require(
+                try JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+            #expect(report["isComplete"] as? Bool == true)
+            #expect(exists(index))
+            #expect(!exists(world.newBuild))
+        }
+    }
+
+    @Test("relocate ends with 2 when a file still mentions an old path")
+    func relocateIncomplete() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            try FileManager.default.copyItem(atPath: world.oldBuild, toPath: world.newBuild)
+            let locked = world.newBuild + "/out/escaped.json"
+            #expect(chflags(locked, UInt32(UF_IMMUTABLE)) == 0)
+            defer { chflags(locked, 0) }
+            let result = try output(
+                of: tool,
+                [
+                    "relocate", "--from-worktree", world.old, "--to-worktree", world.new, "--from-scratch-path",
+                    world.oldBuild, "--to-scratch-path", world.newBuild, "--in-place", "--json",
+                ])
+            #expect(result.status == 2, "\(result.errors)")
+            let report = try #require(
+                try JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+            #expect(report["isComplete"] as? Bool == false)
+            #expect(report["leftovers"] as? [String] == [locked])
+        }
+    }
+
+    @Test("relocate stops after SIGTERM and ends with 143")
+    func relocateTerminated() throws {
+        try withScratchFolder { root in
+            let world = World(root: root)
+            try world.make()
+            // A full pipe holds the tool at its first progress line, inside the relocation and
+            // after it began to listen for SIGTERM.
+            var ends: [Int32] = [0, 0]
+            try #require(pipe(&ends) == 0)
+            defer { close(ends[0]) }
+            _ = fcntl(ends[1], F_SETFL, O_NONBLOCK)
+            let filler = [UInt8](repeating: 0x20, count: 4096)
+            while write(ends[1], filler, filler.count) > 0 {}
+            _ = fcntl(ends[1], F_SETFL, 0)
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tool)
+            process.arguments = [
+                "relocate", "--from-worktree", world.old, "--to-worktree", world.new, "--from-scratch-path",
+                world.oldBuild, "--to-scratch-path", world.newBuild, "--json", "--progress-json",
+            ]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)
+            try process.run()
+            try? (process.standardError as? FileHandle)?.close()
+
+            // The signal is handled once it is delivered, not when the progress line is written.
+            Thread.sleep(forTimeInterval: 0.5)
+            #expect(process.isRunning)
+            kill(process.processIdentifier, SIGTERM)
+            Thread.sleep(forTimeInterval: 0.2)
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while read(ends[0], &buffer, buffer.count) > 0 {}
+            process.waitUntilExit()
+            #expect(process.terminationReason == .exit)
+            #expect(process.terminationStatus == 143)
+        }
+    }
+
     @Test("relocate refuses paths of different lengths and options that do not pair up")
     func relocateRefuses() throws {
         try withScratchFolder { root in
