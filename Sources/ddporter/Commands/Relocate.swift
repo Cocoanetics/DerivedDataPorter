@@ -73,7 +73,8 @@ struct Relocate: ParsableCommand {
     @Flag(
         help: """
             Print the report as one JSON object on standard output instead of the table. Exits with \
-            2 if a file still mentions an old path, 143 after SIGTERM, 1 after any other error.
+            2 if a file still mentions an old path, 143 after SIGTERM, 64 after a usage error, 1 \
+            after any other error.
             """)
     var json = false
 
@@ -117,7 +118,8 @@ struct Relocate: ParsableCommand {
         if prepareIndexOnly, let indexURL {
             let start = Date()
             try relocation.prepareIndex(at: indexURL)
-            if json { try printJSON(PreparedIndexJSON(totalDuration: Date().timeIntervalSince(start))) }
+            termination.finish()
+            if json { try printJSON(ReportJSON(preparedIndexIn: Date().timeIntervalSince(start))) }
             return
         }
         let progress = ProgressLines(isEnabled: progressJson)

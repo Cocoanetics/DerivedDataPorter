@@ -25,12 +25,20 @@ public final class ChildProcesses: @unchecked Sendable {
         _ = lock.withLock { running.remove(process.processIdentifier) }
     }
 
-    /// Sends `signal` to every child that runs and starts no more. Safe to call from any thread.
+    /// Sends `signal` to every child that runs and starts no more, in this whole process, until
+    /// `resume` is called. A relocation that then wants to start one fails at what it needed it for.
+    /// Safe to call from any thread.
     public static func terminateAll(with signal: Int32 = SIGTERM) {
         let identifiers = shared.lock.withLock {
             shared.isTerminating = true
             return shared.running
         }
         for identifier in identifiers { kill(identifier, signal) }
+    }
+
+    /// Lets relocations start children again after `terminateAll`, once the relocations it was
+    /// meant to stop have returned.
+    public static func resume() {
+        shared.lock.withLock { shared.isTerminating = false }
     }
 }

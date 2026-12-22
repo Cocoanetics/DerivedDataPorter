@@ -142,6 +142,11 @@ struct CommandLineTests {
             let report = try #require(
                 try JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
             #expect(report["isComplete"] as? Bool == true)
+            // The same keys as the report of a relocation, so that one schema reads both.
+            #expect(report["leftovers"] as? [String] == [])
+            #expect((report["steps"] as? [Any])?.isEmpty == true)
+            #expect(report["patchedFiles"] as? Int == 0)
+            #expect(report["summary"] is String)
             #expect(exists(index))
             #expect(!exists(world.newBuild))
         }
@@ -243,16 +248,22 @@ struct CommandLineTests {
             let arguments = ["relocate", "--from-worktree", world.old, "--from-scratch-path", world.oldBuild]
             let longer = try output(
                 of: tool, arguments + ["--to-worktree", world.new + "B", "--to-scratch-path", world.new + "B/.build"])
-            #expect(longer.status != 0)
+            #expect(longer.status == 1)
             #expect(!exists(world.new + "B/.build"))
 
             let unpaired = try output(
                 of: tool,
                 arguments + ["--to-worktree", world.new, "--to-scratch-path", world.newBuild, "--from-other", root])
-            #expect(unpaired.status != 0)
+            // Wrong options end with 64 (EX_USAGE), as the exit codes of relocate say.
+            #expect(unpaired.status == 64)
             #expect(unpaired.errors.contains("Every --from-other needs a --to-other."))
             #expect(!exists(world.newBuild))
-            #expect(try output(of: tool, ["relocate"]).status != 0)
+            #expect(try output(of: tool, ["relocate"]).status == 64)
+            let misspelled = try output(
+                of: tool,
+                arguments + ["--to-worktree", world.new, "--to-scratch-path", world.newBuild, "--jsn"])
+            #expect(misspelled.status == 64)
+            #expect(!exists(world.newBuild))
         }
     }
 

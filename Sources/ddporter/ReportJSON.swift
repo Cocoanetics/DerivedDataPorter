@@ -38,13 +38,23 @@ struct ReportJSON: Encodable {
         notes = report.notes
         summary = report.summary
     }
-}
 
-/// What `relocate --prepare-index-only --json` prints.
-struct PreparedIndexJSON: Encodable {
-    let version = DDPorter.version
-    let isComplete = true
-    let totalDuration: TimeInterval
+    /// What `relocate --prepare-index-only --json` prints: the same keys, with nothing relocated.
+    init(preparedIndexIn duration: TimeInterval) {
+        isComplete = true
+        leftovers = []
+        totalDuration = duration
+        cloneDuration = 0
+        patchDuration = 0
+        steps = []
+        scannedBytes = 0
+        patchedFiles = 0
+        indexedFiles = 0
+        recordedFiles = 0
+        recomputedSignatures = 0
+        notes = []
+        summary = "scan index written"
+    }
 }
 
 /// Writes `relocate --progress-json` lines to standard error: `{"done":3,"step":"files","total":9}`,
