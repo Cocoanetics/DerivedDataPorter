@@ -8,7 +8,7 @@ struct ReportJSON: Encodable {
         let duration: TimeInterval
     }
 
-    let version = DDPorter.version
+    let version = PorterVersion.current
     let isComplete: Bool
     let leftovers: [String]
     let totalDuration: TimeInterval
