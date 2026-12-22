@@ -26,6 +26,14 @@ struct CommandLineTests {
         try #require(FileManager.default.isExecutableFile(atPath: tool), "The tool is not built at \(tool)")
     }
 
+    @Test("--version prints only the package release and exits successfully")
+    func version() throws {
+        let result = try output(of: tool, ["--version"])
+        #expect(result.status == 0)
+        #expect(result.output == PorterVersion.current + "\n")
+        #expect(result.errors.isEmpty)
+    }
+
     @Test("relocate clones and patches a build folder and says what it did")
     func relocate() throws {
         try withScratchFolder { root in

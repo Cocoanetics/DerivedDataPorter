@@ -1,4 +1,5 @@
 import ArgumentParser
+import DerivedDataPorter
 
 @main
 struct DDPorter: ParsableCommand {
@@ -14,6 +15,7 @@ struct DDPorter: ParsableCommand {
             one sourcekit-lsp keeps. Each old path must be exactly as long as its replacement, \
             because paths are replaced inside binary files.
             """,
+        version: PorterVersion.current,
         subcommands: [Relocate.self, Check.self, UnitName.self, XcodeSuffix.self]
     )
 }
