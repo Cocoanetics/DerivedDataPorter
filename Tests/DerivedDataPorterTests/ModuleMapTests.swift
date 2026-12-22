@@ -75,4 +75,10 @@ struct ModuleMapTests {
         // The job and the missing map force 0 and 5; 1 names the most of what is left, 3 the rest.
         #expect(driven == [true, true, false, true, false, true])
     }
+
+    @Test("A target that names no path is neither forced nor chosen")
+    func skipsEmptyPaths() {
+        let driven = ModuleRelocator.drivenTargets(needingJob: [false, false], paths: [[], ["a"]])
+        #expect(driven == [false, true])
+    }
 }

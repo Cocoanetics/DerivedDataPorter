@@ -138,9 +138,12 @@ enum ModuleRelocator {
             else { return nil }
             return (path, data)
         }
+        // A target without sources is never planned, so it names no path for the others.
         let driven = drivenTargets(
             needingJob: prepared.map { $0?.needsJob ?? false },
-            paths: oldMaps.map { $0.map { Set(modulePaths(in: $0.data).values) } })
+            paths: zip(prepared, oldMaps).map { sources, oldMap in
+                sources == nil ? [] : oldMap.map { Set(modulePaths(in: $0.data).values) }
+            })
         let planned = Slots<Planned>(count: items.count)
         func runDrivers(for indices: [Int]) {
             DispatchQueue.concurrentPerform(iterations: indices.count) { position in
