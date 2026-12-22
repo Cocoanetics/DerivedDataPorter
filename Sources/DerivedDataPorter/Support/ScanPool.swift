@@ -1,6 +1,6 @@
 import Foundation
 
-/// All relocations in a host process share these utility workers. Chunking keeps a large tree
+/// All relocations in a host process share these workers. Chunking keeps a large tree
 /// from creating one operation per file, while leaving cores available to compilers.
 ///
 /// The calling thread works through the chunks itself, and helpers only join while a worker is
@@ -17,15 +17,26 @@ enum ScanPool {
         case foreground
         case background
 
-        /// The QoS helpers run at. A relocation is the critical path of whoever waits for the
-        /// build folder, so its helpers run at user-initiated QoS: at utility QoS macOS keeps them
-        /// mostly on the efficiency cores, which made a relocation of an 11 GB SwiftPM build take
-        /// three times as long on a Mac Studio (files 53 s instead of 12 s). Background work,
-        /// such as preparing a scan index, stays at utility QoS.
-        var helperQoS: DispatchQoS.QoSClass {
+        /// The QoS helpers run at: the caller's own, so the caller decides how hard a relocation
+        /// may push. Helpers that always asked for utility QoS were kept mostly on the efficiency
+        /// cores: relocating an 11 GB SwiftPM build on a Mac Studio took about three times as long
+        /// as at user-initiated QoS (files 53 s instead of 12 s), whatever the caller wanted.
+        /// A process that runs relocations alongside compilers can run them at background QoS.
+        ///
+        /// All jobs in a process share one limit of places, and a job waiting for a place does not
+        /// raise the QoS of the threads holding them. So when callers at different QoS relocate at
+        /// the same time, the slowest one sets the pace: a user-initiated relocation may wait for
+        /// chunks that helpers of a background-QoS relocation run under heavy throttling.
+        ///
+        /// Background jobs (index preparation) always run at utility, whatever the caller's QoS:
+        /// never above it, so they yield to relocations, and never below it, so a relocation that
+        /// waits for the places they hold is not held up by throttled threads.
+        func helperQoS(caller: qos_class_t = qos_class_self()) -> DispatchQoS.QoSClass {
             switch self {
-            case .foreground: .userInitiated
-            case .background: .utility
+            case .foreground:
+                let own = DispatchQoS.QoSClass(rawValue: caller) ?? .default
+                return own == .unspecified ? .default : own
+            case .background: return .utility
             }
         }
     }
@@ -46,8 +57,9 @@ enum ScanPool {
         if priority == .foreground { workers.beginForeground() }
         defer { if priority == .foreground { workers.endForeground() } }
         let job = Job(iterations: iterations, chunks: chunks, priority: priority, body: body)
+        let helperQoS = priority.helperQoS()
         for _ in 0..<min(workerCount, chunks) - 1 {
-            DispatchQueue.global(qos: priority.helperQoS).async { job.help(workers) }
+            DispatchQueue.global(qos: helperQoS).async { job.help(workers) }
         }
         while workers.acquire(for: priority, waiting: true) {
             defer { workers.release(for: priority) }

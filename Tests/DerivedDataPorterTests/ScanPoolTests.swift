@@ -24,40 +24,51 @@ struct ScanPoolTests {
         }
     }
 
-    @Test("A relocation's helpers run on the performance cores; background work does not")
+    @Test("Helpers take the caller's QoS; background work always runs at utility")
     func helperQoS() {
-        #expect(ScanPool.Priority.foreground.helperQoS == .userInitiated)
-        #expect(ScanPool.Priority.background.helperQoS == .utility)
+        // A relocation's helpers take the caller's QoS.
+        #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_USER_INITIATED) == .userInitiated)
+        #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_BACKGROUND) == .background)
+        #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_UTILITY) == .utility)
+        #expect(ScanPool.Priority.foreground.helperQoS(caller: QOS_CLASS_UNSPECIFIED) == .default)
+        // Background work runs at utility, never above or below it.
+        #expect(ScanPool.Priority.background.helperQoS(caller: QOS_CLASS_USER_INITIATED) == .utility)
+        #expect(ScanPool.Priority.background.helperQoS(caller: QOS_CLASS_BACKGROUND) == .utility)
     }
 
     @Test(
-        "Foreground helpers really run at user-initiated QoS",
-        .enabled(if: ScanPool.workerCount > 1, "one worker starts no helpers")
+        "A relocation's helpers run at the caller's QoS",
+        .enabled(if: ScanPool.workerCount > 1, "one worker starts no helpers"),
+        arguments: [DispatchQoS.QoSClass.userInitiated, .background]
     )
-    func foregroundHelpersRunAtUserInitiated() {
+    func helpersRunAtTheCallersQoS(_ callerQoS: DispatchQoS.QoSClass) {
         final class Seen: @unchecked Sendable {
             let lock = NSLock()
             var helperClasses: [UInt32] = []
         }
         let seen = Seen()
-        var callerID: UInt64 = 0
-        pthread_threadid_np(nil, &callerID)
-        let caller = callerID
-        // Each file takes long enough that helpers start before the caller has taken every chunk.
-        ScanPool.perform(iterations: 128 * 32) { _ in
-            var threadID: UInt64 = 0
-            pthread_threadid_np(nil, &threadID)
-            if threadID != caller {
-                let qos = qos_class_self()
-                seen.lock.withLock { seen.helperClasses.append(qos.rawValue) }
+        let done = DispatchGroup()
+        DispatchQueue.global(qos: callerQoS).async(group: done) {
+            var callerID: UInt64 = 0
+            pthread_threadid_np(nil, &callerID)
+            let caller = callerID
+            // Each file takes long enough that helpers start before the caller has taken every chunk.
+            ScanPool.perform(iterations: 128 * 32) { _ in
+                var threadID: UInt64 = 0
+                pthread_threadid_np(nil, &threadID)
+                if threadID != caller {
+                    let qos = qos_class_self()
+                    seen.lock.withLock { seen.helperClasses.append(qos.rawValue) }
+                }
+                Thread.sleep(forTimeInterval: 0.0001)
             }
-            Thread.sleep(forTimeInterval: 0.0001)
         }
-        // A helper ran chunks, and none of them ran at utility or background QoS.
-        #expect(!seen.helperClasses.isEmpty)
-        #expect(!seen.helperClasses.contains(QOS_CLASS_UTILITY.rawValue))
-        #expect(!seen.helperClasses.contains(QOS_CLASS_BACKGROUND.rawValue))
-        #expect(seen.helperClasses.contains(QOS_CLASS_USER_INITIATED.rawValue))
+        done.wait()
+        // Every chunk a helper ran, it ran at the caller's QoS. At background QoS macOS may not
+        // start a helper before the caller has taken every chunk, so only user-initiated
+        // callers must see one.
+        if callerQoS == .userInitiated { #expect(!seen.helperClasses.isEmpty) }
+        #expect(seen.helperClasses.allSatisfy { $0 == callerQoS.rawValue.rawValue })
     }
 
     @Test("Concurrent trees share one worker limit and complete every file")
