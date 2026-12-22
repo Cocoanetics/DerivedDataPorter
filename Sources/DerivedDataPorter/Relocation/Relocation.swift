@@ -229,11 +229,10 @@ public struct Relocation: Sendable {
         // Each build folder has a database and driver records of its own: they are signed at once.
         let signing = mapping
         try begin("signatures")
-        for outcome in try Self.eachAtOnce(buildData, { folder in
+        let signatures = try Self.eachAtOnce(buildData) { folder in
             try SignatureRelocator.relocate(buildData: folder, mapping: signing, scheduling: priority)
-        }) {
-            report.signatures.add(outcome)
         }
+        for outcome in signatures { report.signatures.add(outcome) }
         finish("signatures")
         try begin("swift driver")
         for outcome in try Self.eachAtOnce(buildData, { SwiftDriverRecord.relocate(buildData: $0, mapping: signing) }) {
