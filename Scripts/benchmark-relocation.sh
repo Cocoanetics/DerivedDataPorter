@@ -12,8 +12,8 @@
 #    `swift build -c release`) and each run: the copy is relocated to a second set of
 #    equal-length paths without an index, then the index is prepared, then relocated with it.
 #    Each relocation runs under /usr/bin/time -l, into a fresh destination.
-# 3. With --build, `swift build` runs in each destination afterwards and its compiled files are
-#    counted: a relocation that keeps the build incremental compiles few or none.
+# 3. With --build, `swift build` runs in each destination afterwards and the object files it
+#    writes are counted: a relocation that keeps the build incremental compiles few or none.
 #
 # Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
@@ -77,16 +77,16 @@ copy_checkout() {
 
 inside=0
 [[ $scratch == $worktree/* ]] && inside=1
-place() {  # worktree and scratch paths for slot letter $1
+place() {  # worktree and scratch paths for slot letter $1, one per line: paths may hold spaces
     local tree=$(equal_path "$worktree" "$1")
     if (( inside )); then
-        echo "$tree" "$tree${scratch#$worktree}"
+        printf "%s\n" "$tree" "$tree${scratch#$worktree}"
     else
-        echo "$tree" "$(equal_path "$scratch" "$1")"
+        printf "%s\n" "$tree" "$(equal_path "$scratch" "$1")"
     fi
 }
 
-seed=($(place s))
+seed=("${(@f)$(place s)}")
 echo "== seed copy: ${seed[1]}"
 mkdir -p "${seed[1]:h}"
 # Only the checkout is copied; a scratch inside it comes from the relocation.
@@ -103,7 +103,7 @@ for (( number = 1; number <= ${#porters}; number++ )); do
     label=$number-${porter:t}
     for (( run = 1; run <= runs; run++ )); do
         for mode in none index; do
-            dest=($(place d))
+            dest=("${(@f)$(place d)}")
             chmod -R u+w "${dest[1]}" 2>/dev/null || true
             rm -rf "${dest[1]}" "${dest[2]}"
             mkdir -p "${dest[1]:h}"
@@ -122,8 +122,10 @@ for (( number = 1; number <= ${#porters}; number++ )); do
             /usr/bin/time -l $porter relocate $arguments > "$log" 2> "$log.time"
             compiled=-
             if (( build )); then
-                compiled=$(cd "${dest[1]}" && swift build --scratch-path "${dest[2]}" 2>&1 \
-                    | grep -cE '^\[[0-9]+/[0-9]+\] Compiling' || true)
+                # Swift Build names no compiled file in its output: count the object files it writes.
+                touch "$log.built"
+                (cd "${dest[1]}" && swift build --scratch-path "${dest[2]}" > "$log.build" 2>&1) || true
+                compiled=$(find "${dest[2]}" -name '*.o' -newer "$log.built" | wc -l | tr -d ' ')
             fi
             wall=$(awk '/ real /{print $1}' "$log.time")
             rss=$(awk '/maximum resident set size/{printf "%.2f", $1 / 1073741824}' "$log.time")

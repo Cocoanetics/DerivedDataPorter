@@ -22,6 +22,9 @@ enum ModuleRelocator {
         var unchanged = 0
         /// Precompiled modules that got their new name.
         var renamedModules = 0
+        /// Targets whose new module map came from the names that driver runs for other targets
+        /// found, without a driver run of their own.
+        var derivedMaps = 0
         /// Targets whose module was emitted from sources the old worktree still had as they were built.
         var fromOldSources = 0
         /// Targets that are built from files of the build folder alone, which is what the checkouts
@@ -43,6 +46,7 @@ enum ModuleRelocator {
             refreshed += other.refreshed
             unchanged += other.unchanged
             renamedModules += other.renamedModules
+            derivedMaps += other.derivedMaps
             fromOldSources += other.fromOldSources
             dependencies += other.dependencies
             unimported += other.unimported
@@ -117,18 +121,63 @@ enum ModuleRelocator {
         let launched = builds.contains(where: \.isSwiftBuild) ? launchedSearchPaths(scratch: scratch) : [:]
         let searchPaths = builds.map { $0.isSwiftBuild ? launched : [:] }
 
-        let planned = Slots<Planned>(count: items.count)
+        // A driver run costs about a second and a half. A module's new name follows from its old
+        // one, and most targets use modules that others use too. So the driver plans the targets
+        // whose module is emitted again, and as few others as name every module path the rest use.
+        // The rest get their map from what those runs found, or from the driver if that is too little.
+        let sources = Slots<Sources>(count: items.count)
         DispatchQueue.concurrentPerform(iterations: items.count) { index in
-            guard !isCancelled() else { return }
             let item = items[index]
-            planned.set(
-                index,
-                plan(
-                    item.target, emits: item.emits, records: records[item.build],
-                    searchPaths: searchPaths[item.build], scratch: scratch + "/\(index)", oldPath: oldPath))
+            if let found = Sources(of: item.target, emits: item.emits, records: records[item.build], oldPath: oldPath) {
+                sources.set(index, found)
+            }
         }
+        let prepared = sources.all
+        let oldMaps = items.map { item -> (path: String, data: Data)? in
+            guard let path = item.target.moduleMaps.first, let data = FileManager.default.contents(atPath: path)
+            else { return nil }
+            return (path, data)
+        }
+        // A target without sources is never planned, so it names no path for the others.
+        let driven = drivenTargets(
+            needingJob: prepared.map { $0?.needsJob ?? false },
+            paths: zip(prepared, oldMaps).map { sources, oldMap in
+                sources == nil ? [] : oldMap.map { Set(modulePaths(in: $0.data).values) }
+            })
+        let planned = Slots<Planned>(count: items.count)
+        func runDrivers(for indices: [Int]) {
+            DispatchQueue.concurrentPerform(iterations: indices.count) { position in
+                guard !isCancelled() else { return }
+                let index = indices[position]
+                let item = items[index]
+                guard let sources = prepared[index] else { return }
+                planned.set(
+                    index,
+                    plan(
+                        item.target, sources: sources, emits: item.emits, searchPaths: searchPaths[item.build],
+                        scratch: scratch + "/\(index)"))
+            }
+        }
+        runDrivers(for: items.indices.filter { driven[$0] })
+        let known = KnownPaths(planned.all.compactMap { $0?.paths })
+        var undriven: [Int] = []
+        for index in items.indices where !driven[index] && !isCancelled() {
+            guard let sources = prepared[index] else { continue }
+            if let oldMap = oldMaps[index],
+                let derived = derivedPlan(
+                    items[index].target, sources: sources, emits: items[index].emits, oldMap: oldMap, known: known,
+                    scratch: scratch + "/\(index)")
+            {
+                planned.set(index, derived)
+                outcome.derivedMaps += 1
+            } else {
+                undriven.append(index)
+            }
+        }
+        runDrivers(for: undriven)
         var collected: [(build: Int, plan: Plan)] = []
-        for (item, result) in zip(items, planned.all) {
+        for (index, (item, result)) in zip(items, planned.all).enumerated() {
+            if prepared[index] == nil { skip("no sources", item.target) }
             switch result {
             case .plan(let plan)?: collected.append((item.build, plan))
             case .unchanged?: outcome.unchanged += 1
@@ -177,13 +226,14 @@ enum ModuleRelocator {
                 emitted.set(index, .failed(obstacle, nil))
                 return
             }
-            guard plan.emits else {
+            guard plan.emits, let job = plan.job else {
                 emitted.set(index, .notNeeded)
                 return
             }
-            var result = emit(plan)
+            var result = emit(job, of: plan.target)
             if case .module = result,
-                let input = changedInput(of: plan, records: records[build], root: root, oldPath: oldPath)
+                let input = changedInput(
+                    of: job, oldSources: plan.oldSources, records: records[build], root: root, oldPath: oldPath)
             {
                 result = .failed("inputs changed", plan.target.name + ": " + input + " is not as it was built")
             }
@@ -470,23 +520,65 @@ extension ModuleRelocator {
 // MARK: - Planning
 
 extension ModuleRelocator {
+    /// Where the module job of a target reads its sources.
+    private struct Sources {
+        /// Sources read from where the old build had them, because they changed at the new place.
+        let asBuilt: [String: String]
+        /// Why the module of the old build cannot be emitted, if it cannot.
+        let obstacle: String?
+        /// Whether the module is emitted again, which takes the job that the driver plans.
+        let needsJob: Bool
+
+        /// Nil for a target without sources.
+        init?(of target: Target, emits: Bool, records: FileRecords, oldPath: (String) -> String) {
+            // The module has to be the one of the old build, or the targets that import it would not be
+            // compiled against what they find. So it is emitted from the sources that build compiled: a
+            // file that changed since is read where it was then, if it is still there as it was.
+            let sources = target.sources
+            guard !sources.isEmpty else { return nil }
+            var asBuilt: [String: String] = [:]
+            var obstacle: String?
+            for source in sources where emits && !records.isUnchanged(source) {
+                let old = oldPath(source)
+                guard old != source, records.isUnchanged(source, at: old) else {
+                    // The target is compiled again anyway, and for that its precompiled modules still
+                    // get their names, from the sources as they are now.
+                    obstacle = "sources changed"
+                    asBuilt = [:]
+                    break
+                }
+                asBuilt[source] = old
+            }
+            self.asBuilt = asBuilt
+            self.obstacle = obstacle
+            needsJob = emits && obstacle == nil
+        }
+    }
+
+    /// The job that emits a target's module, with every output sent to a scratch directory.
+    private struct Job {
+        let arguments: [String]
+        let environment: [String: String]
+        /// Where the job writes the module.
+        let output: String
+        /// Where the job lists every file it read.
+        let dependencies: String
+    }
+
     /// What the driver would do for a target at the new place.
     private struct Plan {
         let target: Target
-        /// The job that emits the target's module, with every output sent to a scratch directory.
-        let job: [String]
-        let environment: [String: String]
-        /// Where that job writes the module.
-        let output: String
-        /// The explicit module map the driver wrote, and the one of the old build it replaces.
+        /// The job that emits the module; none for a map that was derived without the driver.
+        let job: Job?
+        /// The explicit module map at the new place, and the one of the old build it replaces.
         let newMap: String
         let oldMap: String
         /// Precompiled modules the new map names differently, as old and new path.
         let renames: [(old: String, new: String)]
+        /// Every module path of the old map that the new map has, with the path it has there.
+        let paths: [(old: String, new: String)]
         /// Sources read from where the old build had them, because they changed at the new place.
         let oldSources: Set<String>
-        /// Where the job lists every file it read.
-        let dependencies: String
         /// Whether another target is compiled against the module, so that it has to be emitted.
         let emits: Bool
         /// Why the module of the old build cannot be emitted, if it cannot.
@@ -495,37 +587,27 @@ extension ModuleRelocator {
 
     private enum Planned {
         case plan(Plan)
-        case unchanged
+        /// The new map is the old one; these are its module paths, each with itself.
+        case unchanged(paths: [(old: String, new: String)])
         case skipped(String, String?)
+
+        /// What the driver run found about module paths.
+        var paths: [(old: String, new: String)]? {
+            switch self {
+            case .plan(let plan): plan.paths
+            case .unchanged(let paths): paths
+            case .skipped: nil
+            }
+        }
     }
 
     private static func plan(
-        _ target: Target, emits: Bool, records: FileRecords, searchPaths: [String: String], scratch: String,
-        oldPath: (String) -> String
+        _ target: Target, sources: Sources, emits: Bool, searchPaths: [String: String], scratch: String
     ) -> Planned {
-        // The module has to be the one of the old build, or the targets that import it would not be
-        // compiled against what they find. So it is emitted from the sources that build compiled: a
-        // file that changed since is read where it was then, if it is still there as it was.
-        let sources = target.sources
-        guard !sources.isEmpty else { return .skipped("no sources", nil) }
-        var asBuilt: [String: String] = [:]
-        var obstacle: String?
-        for source in sources where emits && !records.isUnchanged(source) {
-            let old = oldPath(source)
-            guard old != source, records.isUnchanged(source, at: old) else {
-                // The target is compiled again anyway, and for that its precompiled modules still
-                // get their names, from the sources as they are now.
-                obstacle = "sources changed"
-                asBuilt = [:]
-                break
-            }
-            asBuilt[source] = old
-        }
-
         let temporary = scratch + "/tmp"
         let listing = scratch + "/jobs"
         guard (try? FileManager.default.createDirectory(atPath: temporary, withIntermediateDirectories: true)) != nil,
-            let driverArguments = target.arguments(reading: asBuilt, listsIn: scratch + "/lists")
+            let driverArguments = target.arguments(reading: sources.asBuilt, listsIn: scratch + "/lists")
         else { return .skipped("no scratch space", nil) }
         var environment = target.environment
         environment["TMPDIR"] = temporary + "/"
@@ -540,7 +622,7 @@ extension ModuleRelocator {
         diagnostics?.restore()
         guard status == 0, let jobs = try? String(contentsOfFile: listing, encoding: .utf8) else {
             // Sources that changed may not compile at all, which is not for this step to report.
-            if let obstacle { return .skipped(obstacle, nil) }
+            if let obstacle = sources.obstacle { return .skipped(obstacle, nil) }
             // A driver that says nothing has still failed for a reason worth a line.
             let silent =
                 status.map { "the driver ended with status \($0) and no message" }
@@ -560,7 +642,8 @@ extension ModuleRelocator {
         guard let newData = FileManager.default.contents(atPath: newMap), let oldMap = target.moduleMaps.first,
             let oldData = FileManager.default.contents(atPath: oldMap)
         else { return .skipped("no module map", nil) }
-        if newData == oldData { return .unchanged }
+        let paths = pathPairs(from: oldData, to: newData)
+        if newData == oldData { return .unchanged(paths: paths) }
 
         // Send every output to the scratch directory and drop what only the stand-alone driver adds.
         let outputs = scratch + "/out"
@@ -603,47 +686,30 @@ extension ModuleRelocator {
         job.environment.merge(environment) { own, _ in own }
         return .plan(
             Plan(
-                target: target, job: [job.arguments[0]] + arguments, environment: job.environment, output: output,
-                newMap: newMap, oldMap: oldMap, renames: renames(from: oldData, to: newData),
-                oldSources: Set(asBuilt.values), dependencies: dependencies ?? outputs + "/dependencies.d",
-                emits: emits, obstacle: obstacle))
+                target: target,
+                job: Job(
+                    arguments: [job.arguments[0]] + arguments, environment: job.environment, output: output,
+                    dependencies: dependencies ?? outputs + "/dependencies.d"),
+                newMap: newMap, oldMap: oldMap, renames: paths.filter { $0.old != $0.new }, paths: paths,
+                oldSources: Set(sources.asBuilt.values), emits: emits, obstacle: sources.obstacle))
     }
 
-    /// The job in the driver's listing that does nothing but emit the module.
-    private static func moduleJob(in listing: String) -> (arguments: [String], environment: [String: String])? {
-        for line in listing.split(separator: "\n") {
-            let (words, comment) = shellWords(line)
-            // The mode comes first. Further back, `-emit-module` is also what a precompiled module's
-            // job passes on to Clang.
-            guard words.count > 2, words[1] == "-frontend", words[2] == "-emit-module" else { continue }
-            // After the arguments the driver lists what the job needs in its environment.
-            var environment: [String: String] = [:]
-            for assignment in comment {
-                guard let equals = assignment.firstIndex(of: "=") else { continue }
-                environment[String(assignment[..<equals])] = String(assignment[assignment.index(after: equals)...])
-            }
-            return (words, environment)
-        }
-        return nil
-    }
-
-    /// The modules that two explicit module maps place at different paths.
-    private static func renames(from old: Data, to new: Data) -> [(old: String, new: String)] {
-        func paths(_ data: Data) -> [String: String] {
-            var result: [String: String] = [:]
-            for case let entry as [String: Any] in (try? JSONSerialization.jsonObject(with: data)) as? [Any] ?? [] {
-                guard let name = entry["moduleName"] as? String else { continue }
-                for (key, value) in entry where key.hasSuffix("Path") {
-                    if let path = value as? String { result[name + " " + key] = path }
-                }
-            }
-            return result
-        }
-        let oldPaths = paths(old)
-        return paths(new).compactMap { key, path in
-            guard let oldPath = oldPaths[key], oldPath != path else { return nil }
-            return (oldPath, path)
-        }
+    /// The plan for a target whose module is not emitted, from what driver runs for other targets
+    /// found, or nil if they did not find every module path of its map.
+    private static func derivedPlan(
+        _ target: Target, sources: Sources, emits: Bool, oldMap: (path: String, data: Data), known: KnownPaths,
+        scratch: String
+    ) -> Planned? {
+        guard let (map, renames) = derivedMap(from: oldMap.data, known: known) else { return nil }
+        guard !renames.isEmpty else { return .unchanged(paths: []) }
+        let newMap = scratch + "/" + (oldMap.path as NSString).lastPathComponent
+        guard (try? FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)) != nil,
+            (try? map.write(to: URL(fileURLWithPath: newMap))) != nil
+        else { return nil }
+        return .plan(
+            Plan(
+                target: target, job: nil, newMap: newMap, oldMap: oldMap.path, renames: renames, paths: [],
+                oldSources: [], emits: emits, obstacle: sources.obstacle))
     }
 }
 
@@ -657,13 +723,13 @@ extension ModuleRelocator {
         case failed(String, String?)
     }
 
-    private static func emit(_ plan: Plan) -> Emitted {
-        let errors = plan.output + ".errors"
+    private static func emit(_ job: Job, of target: Target) -> Emitted {
+        let errors = job.output + ".errors"
         let status = run(
-            plan.job[0], Array(plan.job.dropFirst()), environment: plan.environment,
-            directory: plan.target.workingDirectory, output: plan.output + ".output", errors: errors)
-        guard status == 0, let module = FileManager.default.contents(atPath: plan.output), !module.isEmpty else {
-            return .failed("module job failed", firstLine(of: errors, for: plan.target))
+            job.arguments[0], Array(job.arguments.dropFirst()), environment: job.environment,
+            directory: target.workingDirectory, output: job.output + ".output", errors: errors)
+        guard status == 0, let module = FileManager.default.contents(atPath: job.output), !module.isEmpty else {
+            return .failed("module job failed", firstLine(of: errors, for: target))
         }
         return .module([UInt8](module))
     }
@@ -671,10 +737,10 @@ extension ModuleRelocator {
     /// A file the module job read that is not as the old build saw it, if there is one. Then the
     /// module is not the old build's either: a changed header changes what a module says.
     private static func changedInput(
-        of plan: Plan, records: FileRecords, root: String, oldPath: (String) -> String
+        of job: Job, oldSources: Set<String>, records: FileRecords, root: String, oldPath: (String) -> String
     ) -> String? {
-        guard let listing = try? String(contentsOfFile: plan.dependencies, encoding: .utf8) else {
-            return plan.dependencies
+        guard let listing = try? String(contentsOfFile: job.dependencies, encoding: .utf8) else {
+            return job.dependencies
         }
         var checked: Set<String> = []
         for line in listing.split(separator: "\n") {
@@ -683,7 +749,7 @@ extension ModuleRelocator {
             guard let colon = words.firstIndex(of: ":") else { continue }
             for input in words[(colon + 1)...] where checked.insert(input).inserted {
                 // The build folder is the old build's, and so is a source taken from the old worktree.
-                if input.hasPrefix(root + "/") || plan.oldSources.contains(input) { continue }
+                if input.hasPrefix(root + "/") || oldSources.contains(input) { continue }
                 if records.knows(input) ? !records.isUnchanged(input) : oldPath(input) != input { return input }
             }
         }
@@ -706,71 +772,6 @@ extension ModuleRelocator {
             ancestor = (ancestor as NSString).deletingLastPathComponent
         }
         return missing.reversed().filter { mkdir($0, 0o755) == 0 }
-    }
-
-    /// Runs a compiler and returns its exit status, or nil if it could not be started or had to be stopped.
-    private static func run(
-        _ executable: String, _ arguments: [String], environment: [String: String], directory: String,
-        output: String, errors: String
-    ) -> Int32? {
-        let files = FileManager.default
-        guard files.createFile(atPath: output, contents: nil), files.createFile(atPath: errors, contents: nil),
-            let outputHandle = FileHandle(forWritingAtPath: output),
-            let errorHandle = FileHandle(forWritingAtPath: errors)
-        else { return nil }
-        defer {
-            try? outputHandle.close()
-            try? errorHandle.close()
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.environment = environment
-        process.currentDirectoryURL = URL(fileURLWithPath: directory)
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = outputHandle
-        process.standardError = errorHandle
-        guard (try? process.run()) != nil else { return nil }
-        // A compiler that hangs must not hang the relocation.
-        let identifier = process.processIdentifier
-        let watchdog = DispatchWorkItem { kill(identifier, SIGKILL) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + compilerTimeout, execute: watchdog)
-        process.waitUntilExit()
-        watchdog.cancel()
-        return process.terminationReason == .exit ? process.terminationStatus : nil
-    }
-
-    private static let compilerTimeout: TimeInterval = 600
-
-    /// The variables through which Clang takes header search paths from the environment.
-    private static let searchPathVariables = [
-        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
-    ]
-
-    /// What those variables hold in a `swift build` that is started from the environment of this
-    /// process.
-    ///
-    /// A build scans dependencies inside its build service, so the scan sees the environment of
-    /// the service and not the recorded one that the compilers get. Xcode's service has no search
-    /// paths in it. `swift build` is its own service, and `/usr/bin/swift` starts it through
-    /// `xcrun`, which adds `CPATH=/usr/local/include` unless `SDKROOT` is set. The scan keeps its
-    /// modules in a folder of `ModuleCache.noindex` that is named after a hash of all search
-    /// paths: a driver that scans without that one fills a folder no build reads, and would miss
-    /// a header the build finds there.
-    private static func launchedSearchPaths(scratch: String) -> [String: String] {
-        var values = searchPathVariables.map { ProcessInfo.processInfo.environment[$0] ?? "" }
-        let listing = scratch + "/search-paths"
-        let script = searchPathVariables.map { "printf '%s\\n' \"$\($0)\"" }.joined(separator: "; ")
-        if (try? FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)) != nil,
-            run(
-                "/usr/bin/xcrun", ["/bin/sh", "-c", script], environment: ProcessInfo.processInfo.environment,
-                directory: "/", output: listing, errors: scratch + "/search-path-errors") == 0,
-            let lines = try? String(contentsOfFile: listing, encoding: .utf8)
-        {
-            let launched = lines.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            if launched.count >= values.count { values = Array(launched.prefix(values.count)) }
-        }
-        return Dictionary(uniqueKeysWithValues: zip(searchPathVariables, values).filter { !$0.1.isEmpty })
     }
 
     private static func firstLine(of path: String, for target: Target) -> String? {

@@ -87,8 +87,17 @@ nothing is reported with its exit status.
 
 ### Cost
 
-One driver run per target that can be compiled again, about 1.4 s each and limited by the number
-of cores, and one module job per imported module, as long as its longest one.
+One driver run per target whose module is emitted again, about 1.4 s each and limited by the
+number of cores, and one module job per imported module, as long as its longest one.
+
+The other targets need only their new map. A module's new name follows from its old one, and
+most targets share their modules with others, so the driver also plans as few of them as name
+every module path the rest use, the one that names the most paths not yet named first. Each
+remaining target's map is its old map with every path replaced by the one those runs found; a
+target whose map names a path no run found, or one two runs placed differently, is planned by
+the driver. On a MissionControl seed with no module to emit, 11 driver runs gave the maps of
+101 targets, each byte for byte the map the driver writes, and planning took 5.4 s instead of
+14 to 15 s.
 
 | Project | Swift targets | Planned | Emitted | Time |
 | --- | --- | --- | --- | --- |
