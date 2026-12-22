@@ -23,11 +23,22 @@ enum FilePatcher {
         of patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer, at candidates: [Int]? = nil,
         within data: [Range<Int>]? = nil
     ) -> [(offset: Int, pattern: BytePattern)] {
-        guard let base = bytes.baseAddress else { return [] }
+        scan(for: patterns, hashes: hashes, in: bytes, at: candidates, within: data).matches
+    }
+
+    /// What `matches` finds, and with `recording`, the offsets the search passed where the shared
+    /// beginning of a group of the patterns or a hash stands: what `candidates(of:hashes:in:within:)`
+    /// finds for `searchPrefixes(of: patterns)`, without a second pass. Nil where the search went
+    /// another way and passed none.
+    static func scan(
+        for patterns: [BytePattern], hashes: PathHashes, in bytes: UnsafeRawBufferPointer, at candidates: [Int]? = nil,
+        within data: [Range<Int>]? = nil, recording: Bool = false
+    ) -> (matches: [(offset: Int, pattern: BytePattern)], candidates: [Int]?) {
+        guard let base = bytes.baseAddress else { return ([], recording ? [] : nil) }
         let size = bytes.count
         let groups = groups(of: patterns).filter { $0.needle.count <= size }
-        guard let scan = AnchorScan(needles: groups.map(\.needle), hashes: !hashes.isEmpty) else {
-            return matchesOneByOne(of: patterns, hashes: hashes, in: bytes)
+        guard let anchors = AnchorScan(needles: groups.map(\.needle), hashes: !hashes.isEmpty) else {
+            return (matchesOneByOne(of: patterns, hashes: hashes, in: bytes), nil)
         }
         // Every group and the hashes are searched for in the same pass. Each keeps its own place,
         // so each finds what a search for it alone would: after a match, it goes on behind it.
@@ -35,14 +46,19 @@ enum FilePatcher {
         var resume = [Int](repeating: 0, count: groups.count)
         var hashed: [Match] = []
         var hashResume = 0
+        var passed: [Int] = []
         func visit(_ offset: Int) {
             let first = bytes[offset]
             let second = bytes[offset + 1]
+            var begins = false
             for (index, group) in groups.enumerated()
-            where offset >= resume[index] && group.needle[0] == first && group.needle[1] == second
+            where (recording || offset >= resume[index]) && group.needle[0] == first && group.needle[1] == second
                 && offset + group.needle.count <= size
                 && memcmp(base + offset, group.needle, group.needle.count) == 0
             {
+                begins = true
+                // Inside a match a beginning is recorded, not matched.
+                guard offset >= resume[index] else { continue }
                 let match = group.patterns.first { pattern in
                     offset + pattern.old.count <= size
                         && memcmp(base + offset, pattern.old, pattern.old.count) == 0
@@ -53,15 +69,17 @@ enum FilePatcher {
                     resume[index] = offset + match.old.count
                 }
             }
-            if offset >= hashResume, let pattern = hashes.pattern(at: offset, in: bytes) {
-                hashed.append((offset, pattern))
-                hashResume = offset + pattern.old.count
+            let hash = recording || offset >= hashResume ? hashes.pattern(at: offset, in: bytes) : nil
+            if let hash, offset >= hashResume {
+                hashed.append((offset, hash))
+                hashResume = offset + hash.old.count
             }
+            if recording, begins || hash != nil { passed.append(offset) }
         }
         if let candidates {
             for offset in candidates where offset + 1 < size { visit(offset) }
         } else {
-            scan.forEachCandidate(in: bytes, within: data) { offset in
+            anchors.forEachCandidate(in: bytes, within: data) { offset in
                 visit(offset)
                 return true
             }
@@ -71,7 +89,7 @@ enum FilePatcher {
         for groupHits in hits {
             found = merged(found, unclaimed(groupHits, by: found))
         }
-        return merged(found, hashed)
+        return (merged(found, hashed), recording ? passed : nil)
     }
 
     /// The same search one pattern group at a time, each with its own pass over the bytes. For
@@ -256,22 +274,31 @@ enum FilePatcher {
     /// With `recorded`, what a seed index knows of the file as it is: only the recorded candidates
     /// are looked at, so only the pages around them are read, and coverage data is not looked for
     /// where the index found none.
+    ///
+    /// Without it, the file is scanned in full, and `scanned` is called before anything is written
+    /// with what a seed index would have recorded of the file as it was: the offsets where a shared
+    /// beginning of the patterns or a path hash stands, and whether it holds coverage data.
     @discardableResult
     static func patch(
         fileAt path: String, patterns: [BytePattern], hashes: PathHashes = PathHashes(), tally: Tally? = nil,
-        renewingSignedCode: Bool = false, recorded: ScanIndex.Entry? = nil
+        renewingSignedCode: Bool = false, recorded: ScanIndex.Entry? = nil,
+        scanned: ((_ candidates: [Int], _ hasCoverageData: Bool) -> Void)? = nil
     ) throws -> Int {
         var mayHoldImages = false
+        var passed: [Int]?
         let found =
             try withMappedData(at: path) { bytes, data -> [Match] in
                 mayHoldImages = MachOFile.mayHoldImages(bytes)
                 if let recorded { return matches(of: patterns, hashes: hashes, in: bytes, at: recorded.candidates) }
                 tally?.add("scannedBytes", data.reduce(0) { $0 + $1.count })
-                return matches(of: patterns, hashes: hashes, in: bytes, within: data)
+                let result = scan(for: patterns, hashes: hashes, in: bytes, within: data, recording: scanned != nil)
+                passed = result.candidates
+                return result.matches
             } ?? []
         // Coverage data holds paths compressed, where no search finds them.
         let hasCoverageData =
             mayHoldImages && (recorded.map(\.hasCoverageData) ?? CoverageData.isPresent(inFileAt: path))
+        if recorded == nil, let scanned, let passed { scanned(passed, hasCoverageData) }
         guard !found.isEmpty || hasCoverageData else { return 0 }
         if renewingSignedCode, mayHoldImages, CodeSignature.isPresent(inFileAt: path), renew(fileAt: path) {
             tally?.add("renewedFiles")
