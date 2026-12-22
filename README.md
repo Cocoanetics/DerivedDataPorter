@@ -228,6 +228,11 @@ process-wide worker limit.
 
 ## Development
 
+`ddporter --version` prints the package's release version. Its single source is
+`PorterVersion.current` in `Sources/DerivedDataPorter/PorterVersion.swift`; update it before
+tagging a release, using the same string for the tag (without a `v` prefix). CI also runs on
+release tags and checks the built tool's version against the tag to catch a missed update.
+
 ```
 swift test                 # the unit tests, a second or two
 Scripts/lint.sh            # swift-format and SwiftLint, both strict
