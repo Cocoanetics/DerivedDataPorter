@@ -11,9 +11,9 @@ func bytes(_ string: String) -> [UInt8] {
 
 func text(_ bytes: [UInt8]) -> String { String(decoding: bytes, as: UTF8.self) }
 
-/// On CI, a test run that has not ended after some minutes prints the stack of every thread and
-/// ends, so that a test that hangs shows where instead of running into the job's time limit.
-/// Started by the first test that uses these helpers.
+/// On CI, a test run that has not ended after some minutes prints the stack of every thread once,
+/// so that a test that hangs shows where it waits before the job's time limit ends it. A run that
+/// is merely slow goes on. Started by the first test that uses these helpers.
 private let watchdog: Void = {
     guard ProcessInfo.processInfo.environment["CI"] != nil else { return }
     let thread = Thread {
@@ -25,7 +25,6 @@ private let watchdog: Void = {
         sample.standardError = FileHandle.standardError
         FileHandle.standardError.write(Data("Test run still going after 300 s; the stacks of its threads:\n".utf8))
         if (try? sample.run()) != nil { sample.waitUntilExit() }
-        abort()
     }
     thread.start()
 }()
