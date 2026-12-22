@@ -33,10 +33,13 @@ The final check for leftover paths then reads only what can hold one: a file
 patched at recorded places that is still as the patch step left it is looked at
 around those places and the replacements written there, since a path it searches
 for begins with a recorded pattern and can stand nowhere else. Files the index
-showed to hold no path are skipped as before, and every other file that was
-written, created or changed is read in full. Files with coverage data, whose lists
-are written again elsewhere in the file, are read in full too. `--verify-all`
-(`verifiesAll:`) reads every patched or changed file in full, as earlier versions did.
+showed to hold no path are skipped as before. A file scanned in full, without an
+index or because it changed since, is checked the same way right after it is
+patched: the scan that found its paths passed every place where one may begin and
+records them as an index would. Every other file that was written, created or
+changed is read in full. Files with coverage data, whose lists are written again
+elsewhere in the file, are read in full too. `--verify-all` (`verifiesAll:`) reads
+every patched or changed file in full, as earlier versions did.
 
 `Report.scannedBytes` counts bytes mapped for plain pattern searches during file
 patching and final verification, including repeated reads; pages read around

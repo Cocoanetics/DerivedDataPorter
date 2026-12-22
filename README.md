@@ -80,7 +80,7 @@ deprecated `--build-system native` is not supported.
 | `--skip-modules` | Run no compiler; the first edit of a target then recompiles every target that imports it |
 | `--from-other <path>` `--to-other <path>` | One more path the build folder names that differs for the new checkout, such as the second folder Xcode.app keeps for a package, see [Docs/Index.md](Docs/Index.md). Repeatable |
 | `--scan-index <file>` | Read a seed index written with `--prepare-index-only`: only the files and the places in them it recorded are looked at, see [Docs/SeedScanIndex.md](Docs/SeedScanIndex.md) |
-| `--verify-all` | With `--scan-index`, still read every patched file in full when checking for leftover paths |
+| `--verify-all` | Read every patched file in full when checking for leftover paths, not only around the places a path may begin |
 | `--json` | Print the report as one JSON object on standard output (`version`, `isComplete`, `leftovers`, the durations and `steps`, `scannedBytes`, `patchedFiles`, `indexedFiles`, `recordedFiles`, `notes`, `summary`); also with `--prepare-index-only`, which has the same keys with empty lists and zeros |
 | `--progress-json` | Print each step's progress on standard error, one `{"step","done","total"}` object a line; `total` is left out on the line that begins a step. After an error, a plain-text `Error: …` line follows |
 | `--max-workers <n>` | Use at most this many scan workers, the calling thread included |

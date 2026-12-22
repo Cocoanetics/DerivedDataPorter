@@ -44,8 +44,8 @@ public struct Relocation: Sendable {
     ///     Swift compiler the folder was built with once per target. Without it, the first edit of a
     ///     target recompiles every target that imports it; see Docs/Modules.md.
     ///   - verifiesAll: Read every file that was patched or changed in the final check for old
-    ///     paths. Without it, a file that a seed index let patch at the places it recorded is only
-    ///     looked at around those places.
+    ///     paths. Without it, a patched file is only looked at around the places where a seed index
+    ///     or the scan that patched it found a path may begin, right after it is patched.
     public init(
         oldWorktree: String, newWorktree: String, oldBuildFolder oldDerivedData: String,
         newBuildFolder newDerivedData: String, otherFolders: [(old: String, new: String)] = [],
@@ -197,14 +197,13 @@ public struct Relocation: Sendable {
         let searched = PathMapping.patterns(finding: moved) + mapping.relativePatterns
         let packed = PackedStrings.patterns(finding: moved)
         let packedHitsHold = index?.supports(packed: packed) == true
-        // Where the index recorded every place a searched path can stand, the patched files are
-        // looked at only there, right after each is patched.
-        let isTargeted = !verifiesAll && index?.covers(searched) == true
+        // Where the index recorded every place a searched path can stand, or the scan that patched
+        // a file passed them, the patched files are looked at only there, right after each is patched.
         let patched = Relocator.patchTree(
             at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
             index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing,
-            check: isTargeted
-                ? Relocator.RecordedCheck(patterns: searched, packed: packed, packedHitsHold: packedHitsHold) : nil,
+            check: verifiesAll
+                ? nil : Relocator.RecordedCheck(patterns: searched, packed: packed, packedHitsHold: packedHitsHold),
             monitor: monitor)
         finish("files")
         try monitor.checkCancellation()
@@ -262,7 +261,7 @@ public struct Relocation: Sendable {
         // A patched file that is still as it was when it was checked is not read again.
         report.leftovers = Relocator.leftovers(
             at: newDerivedData, patterns: searched, packed: packed, untouched: patched.untouched,
-            recorded: isTargeted ? patched.recorded : [:], reach: patched.reach,
+            recorded: patched.recorded, reach: patched.reach,
             packedHitsHold: packedHitsHold, includesProfiles: false,
             scanTally: tally, listing: listing, monitor: monitor)
         finish("leftovers")
