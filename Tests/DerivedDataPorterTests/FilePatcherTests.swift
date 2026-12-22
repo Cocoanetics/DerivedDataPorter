@@ -171,6 +171,37 @@ struct FilePatcherTests {
         }
     }
 
+    @Test("The scan that patches a file passes the places an index records, also inside a match")
+    func scanRecordsCandidates() throws {
+        try withScratchFolder { folder in
+            let source = "/work/AppA/Sources/net/http.c"
+            let oldHash = text(md5Hex(bytes(source)))
+            let hashes = PathHashes(nodes: [bytes(source), bytes("/work/AppA/build/http-\(oldHash).o")]) {
+                $0.replacingOccurrences(of: "/work/AppA", with: "/work/AppB")
+            }
+            let patterns = [
+                BytePattern(old: bytes("/work/AppA/"), new: bytes("/work/AppB/")),
+                BytePattern(old: bytes("AppA/"), new: bytes("AppB/")),
+                BytePattern(
+                    old: bytes("/work/AppA"), new: bytes("/work/AppB"), siblings: .init(ofOld: [bytes("Shared")])),
+            ]
+            let file = folder + "/file"
+            try write("\(source) /work/AppAShared AppA/ x-\(oldHash).o -", to: file)
+            let recorded = try #require(
+                try withMappedData(at: file) { bytes, data in
+                    FilePatcher.candidates(
+                        of: FilePatcher.searchPrefixes(of: patterns), hashes: hashes, in: bytes, within: data)
+                })
+            #expect(recorded == [0, 6, 30, 47, 54])
+            var passed: [Int]?
+            let replaced = try FilePatcher.patch(fileAt: file, patterns: patterns, hashes: hashes) { candidates, _ in
+                passed = candidates
+            }
+            #expect(passed == recorded)
+            #expect(replaced == 3)
+        }
+    }
+
     @Test("A file gets contents of another length and stays the file it was")
     func replacesContents() throws {
         try withScratchFolder { folder in

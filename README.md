@@ -80,7 +80,7 @@ deprecated `--build-system native` is not supported.
 | `--skip-modules` | Run no compiler; the first edit of a target then recompiles every target that imports it |
 | `--from-other <path>` `--to-other <path>` | One more path the build folder names that differs for the new checkout, such as the second folder Xcode.app keeps for a package, see [Docs/Index.md](Docs/Index.md). Repeatable |
 | `--scan-index <file>` | Read a seed index written with `--prepare-index-only`: only the files and the places in them it recorded are looked at, see [Docs/SeedScanIndex.md](Docs/SeedScanIndex.md) |
-| `--verify-all` | With `--scan-index`, still read every patched file in full when checking for leftover paths |
+| `--verify-all` | Read every patched file in full when checking for leftover paths, not only around the places a path may begin |
 
 A folder beside the checkout or the build folder whose name begins with theirs, `AppAShared`
 beside `AppA`, is taken not to have moved: its paths stay as they are, see

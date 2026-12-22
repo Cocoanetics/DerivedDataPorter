@@ -26,11 +26,13 @@ struct ScanIndexTests {
             #expect(!index.supports([BytePattern(old: bytes("other"), new: bytes("newer"))]))
             let tally = Tally()
             let patched = Relocator.patchTree(
-                at: clone, mapping: mapping, tally: tally, index: index, sourceRoot: source)
+                at: clone, mapping: mapping, tally: tally, index: index, sourceRoot: source,
+                check: .init(patterns: [pattern], packed: [], packedHitsHold: false))
             #expect(tally["indexedFiles"] == 1)
             #expect(tally["recordedFiles"] == 1)
             #expect(tally["scannedBytes"] == 0)
-            #expect(patched.recorded[clone + "/present"] != nil)
+            #expect(patched.recorded[clone + "/present"]?.isScanned == false)
+            #expect(patched.recorded[clone + "/present"]?.isChecked == true)
             #expect(patched.untouched[clone + "/absent"] != nil)
             #expect(text(try contents(of: clone + "/present")) == "/work/AppB/file")
             try write("/work/AppA/new", to: source + "/absent")
@@ -125,6 +127,59 @@ struct ScanIndexTests {
             #expect(reports.allSatisfy { $0.isComplete && $0.recordedFiles == 1 })
             #expect(reports[0].scannedBytes == 0)
             #expect(reports[1].scannedBytes > 100_000)
+        }
+    }
+
+    @Test("Without an index, a patched file is checked right after the scan that patched it, and once")
+    func scannedChecks() throws {
+        try withScratchFolder { folder in
+            let source = folder + "/AppA", target = folder + "/AppB"
+            let build = folder + "/BuildA"
+            for path in [source, target, build] {
+                try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            }
+            let paths = String(repeating: "x", count: 100_000) + source + "/main.swift"
+            try write(paths, to: build + "/paths")
+            var reports: [Relocation.Report] = []
+            for (name, verifiesAll) in [("BuildB", false), ("BuildC", true)] {
+                let relocation = try Relocation(
+                    oldWorktree: source, newWorktree: target,
+                    oldBuildFolder: build, newBuildFolder: folder + "/" + name,
+                    alignsSourceTimes: false, refreshesModules: false, verifiesAll: verifiesAll)
+                reports.append(try relocation.run())
+            }
+            #expect(reports.allSatisfy { $0.isComplete && $0.patchedFiles == 1 && $0.recordedFiles == 0 })
+            #expect(reports[0].scannedBytes == paths.utf8.count)
+            #expect(reports[1].scannedBytes == 2 * paths.utf8.count)
+            #expect(reports[0].tally["checkedScannedFiles"] == 1)
+
+            // Only a check whose paths begin with a scanned pattern can rely on the places it passed.
+            let mapping = try PathMapping(pairs: [.init(old: source, new: target)])
+            let clone = folder + "/BuildD"
+            try Relocator.clone(from: build, to: clone)
+            let other = BytePattern(old: bytes("x" + source), new: bytes("x" + target))
+            let patched = Relocator.patchTree(
+                at: clone, mapping: mapping, tally: Tally(),
+                check: .init(patterns: [other], packed: [], packedHitsHold: false))
+            #expect(patched.recorded.isEmpty)
+        }
+    }
+
+    @Test("A packed path is searched for in full where the places came from a scan, not an index")
+    func scannedPackedLeftovers() throws {
+        try withScratchFolder { folder in
+            let pair = PathMapping.Pair(old: "/work/AppA", new: "/work/AppB")
+            let packed = PackedStrings.patterns(finding: [pair])
+            let old = try #require(PackedStrings.patterns(for: [pair]).first { $0.shift == 0 })
+            let file = folder + "/Module.pcm"
+            try write([0x11, 0x22] + old.old + [0x33], to: file)
+            let stamp = try #require(FileStamp(path: file))
+            let check = Relocator.RecordedCheck(patterns: [], packed: packed, packedHitsHold: true)
+            let entry = ScanIndex.Entry(stamp: stamp)
+            let indexed = Relocator.RecordedPatch(stamp: stamp, entry: entry)
+            #expect(!check.finds(in: file, patch: indexed, reach: 0))
+            let scanned = Relocator.RecordedPatch(stamp: stamp, entry: entry, isScanned: true)
+            #expect(check.finds(in: file, patch: scanned, reach: 0))
         }
     }
 

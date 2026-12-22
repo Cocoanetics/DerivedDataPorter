@@ -59,8 +59,8 @@ struct Relocate: ParsableCommand {
 
     @Flag(
         help: """
-            Read every patched or changed file in the final check for old paths, also those that \
-            --scan-index let patch at recorded places only.
+            Read every patched or changed file in the final check for old paths, not only around \
+            the places where the scan or --scan-index found a path may begin.
             """)
     var verifyAll = false
 
