@@ -1,7 +1,9 @@
 import Foundation
 
-/// All relocations in a host process share these workers. Chunking keeps a large tree
-/// from creating one operation per file, while leaving cores available to compilers.
+/// All relocations in a host process share these workers, one per active core: a single
+/// relocation uses them all, and several share them. Their work waits on the disk about as often
+/// as it computes, so fewer left cores idle. Chunking keeps a large tree from creating one
+/// operation per file.
 ///
 /// The calling thread works through the chunks itself, and helpers only join while a worker is
 /// free. Nobody ever waits for a thread that has not started yet: a caller waits only for a
@@ -41,12 +43,16 @@ enum ScanPool {
         }
     }
 
-    static let workerCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+    static let workerCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
     private static let chunkSize = 128
-    private static let workers = Workers(limit: workerCount)
+    /// The places every relocation of the process shares.
+    static let shared = Workers(limit: workerCount)
 
+    /// Runs `body` for each index, on up to as many threads as `workers` has places. Tests pass
+    /// places of their own, so that what they measure is not shared with other tests.
     static func perform(
-        iterations: Int, priority: Priority = .foreground, body: @escaping @Sendable (Int) -> Void
+        iterations: Int, priority: Priority = .foreground, workers: Workers = shared,
+        body: @escaping @Sendable (Int) -> Void
     ) {
         let chunks = (iterations + chunkSize - 1) / chunkSize
         // Work started from a chunk already counts against the limit.
@@ -58,7 +64,7 @@ enum ScanPool {
         defer { if priority == .foreground { workers.endForeground() } }
         let job = Job(iterations: iterations, chunks: chunks, priority: priority, body: body)
         let helperQoS = priority.helperQoS()
-        for _ in 0..<min(workerCount, chunks) - 1 {
+        for _ in 0..<min(workers.limit, chunks) - 1 {
             DispatchQueue.global(qos: helperQoS).async { job.help(workers) }
         }
         while workers.acquire(for: priority, waiting: true) {
@@ -69,10 +75,10 @@ enum ScanPool {
     }
 
     /// Places for workers across all jobs.
-    private final class Workers: @unchecked Sendable {
+    final class Workers: @unchecked Sendable {
         private static let key = "DerivedDataPorter.ScanPool.working"
         private let condition = NSCondition()
-        private let limit: Int
+        let limit: Int
         private var busy = 0
         private var busyInBackground = 0
         private var foreground = 0

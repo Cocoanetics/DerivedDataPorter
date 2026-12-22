@@ -3,8 +3,15 @@ import Testing
 
 @testable import DerivedDataPorter
 
-@Suite("Shared scan workers")
+/// Serialized: several tests here wait, on a thread of Swift's cooperative pool, for work they
+/// sent to a global queue. On a machine with as few cores as the pool has threads, the system
+/// starts no thread for that work while the cooperative ones wait, and three such tests at once
+/// stopped the whole run on a three-core CI runner.
+@Suite("Shared scan workers", .serialized)
 struct ScanPoolTests {
+    /// Each test runs its jobs on places of its own: the shared ones are taken by the other tests
+    /// running meanwhile, and a machine with one core has only one of them.
+    private static let limit = 4
     private final class Activity: @unchecked Sendable {
         let lock = NSLock()
         var active = 0
@@ -24,6 +31,20 @@ struct ScanPoolTests {
         }
     }
 
+    /// Runs `body` as a caller on a thread of its own. A block for a global queue need not get a
+    /// thread while the cooperative ones wait for it, and these tests wait for their callers.
+    private func onOwnThread(
+        group: DispatchGroup, qos: QualityOfService = .default, _ body: @escaping @Sendable () -> Void
+    ) {
+        group.enter()
+        let thread = Thread {
+            body()
+            group.leave()
+        }
+        thread.qualityOfService = qos
+        thread.start()
+    }
+
     @Test("Helpers take the caller's QoS; background work always runs at utility")
     func helperQoS() {
         // A relocation's helpers take the caller's QoS.
@@ -38,22 +59,22 @@ struct ScanPoolTests {
 
     @Test(
         "A relocation's helpers run at the caller's QoS",
-        .enabled(if: ScanPool.workerCount > 1, "one worker starts no helpers"),
         arguments: [DispatchQoS.QoSClass.userInitiated, .background]
     )
     func helpersRunAtTheCallersQoS(_ callerQoS: DispatchQoS.QoSClass) {
+        let pool = ScanPool.Workers(limit: Self.limit)
         final class Seen: @unchecked Sendable {
             let lock = NSLock()
             var helperClasses: [UInt32] = []
         }
         let seen = Seen()
         let done = DispatchGroup()
-        DispatchQueue.global(qos: callerQoS).async(group: done) {
+        onOwnThread(group: done, qos: callerQoS == .userInitiated ? .userInitiated : .background) {
             var callerID: UInt64 = 0
             pthread_threadid_np(nil, &callerID)
             let caller = callerID
             // Each file takes long enough that helpers start before the caller has taken every chunk.
-            ScanPool.perform(iterations: 128 * 32) { _ in
+            ScanPool.perform(iterations: 128 * 32, workers: pool) { _ in
                 var threadID: UInt64 = 0
                 pthread_threadid_np(nil, &threadID)
                 if threadID != caller {
@@ -71,45 +92,63 @@ struct ScanPoolTests {
         #expect(seen.helperClasses.allSatisfy { $0 == callerQoS.rawValue.rawValue })
     }
 
+    @Test("Callers on Swift's cooperative threads, more of them than there are cores, all complete")
+    func cooperativeCallers() async {
+        let activity = Activity()
+        let callers = ProcessInfo.processInfo.activeProcessorCount * 2
+        // A caller waits for a place only while a worker that has begun holds it, never for a
+        // helper that has yet to start, so blocking every cooperative thread cannot stop them.
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<callers {
+                group.addTask { ScanPool.perform(iterations: 1024) { _ in activity.run() } }
+            }
+        }
+        #expect(activity.completed == callers * 1024)
+        #expect(activity.peak <= ScanPool.workerCount)
+    }
+
     @Test("Concurrent trees share one worker limit and complete every file")
     func sharedLimit() {
+        let pool = ScanPool.Workers(limit: Self.limit)
         let activity = Activity()
         DispatchQueue.concurrentPerform(iterations: 3) { _ in
-            ScanPool.perform(iterations: 1024) { _ in activity.run() }
+            ScanPool.perform(iterations: 1024, workers: pool) { _ in activity.run() }
         }
         #expect(activity.completed == 3072)
         #expect(activity.peak > 0)
-        #expect(activity.peak <= ScanPool.workerCount)
+        #expect(activity.peak <= Self.limit)
     }
 
     @Test("Work started from a worker and from many busy callers completes")
     func nestedAndCrowded() {
+        let pool = ScanPool.Workers(limit: Self.limit)
         let activity = Activity()
         DispatchQueue.concurrentPerform(iterations: 64) { _ in
-            ScanPool.perform(iterations: 4) { _ in
-                ScanPool.perform(iterations: 256) { _ in activity.run() }
+            ScanPool.perform(iterations: 4, workers: pool) { _ in
+                ScanPool.perform(iterations: 256, workers: pool) { _ in activity.run() }
             }
         }
         #expect(activity.completed == 64 * 4 * 256)
-        #expect(activity.peak <= ScanPool.workerCount)
+        #expect(activity.peak <= Self.limit)
     }
 
     @Test("Background work waits while a foreground job is open")
     func backgroundYields() {
+        let pool = ScanPool.Workers(limit: Self.limit)
         let activity = Activity()
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let foreground = DispatchGroup()
-        DispatchQueue.global().async(group: foreground) {
-            ScanPool.perform(iterations: 1) { _ in
+        onOwnThread(group: foreground) {
+            ScanPool.perform(iterations: 1, workers: pool) { _ in
                 started.signal()
                 release.wait()
             }
         }
         started.wait()
         let background = DispatchGroup()
-        DispatchQueue.global().async(group: background) {
-            ScanPool.perform(iterations: 1024, priority: .background) { _ in activity.run() }
+        onOwnThread(group: background) {
+            ScanPool.perform(iterations: 1024, priority: .background, workers: pool) { _ in activity.run() }
         }
         // The foreground job holds one place and leaves the others free, but they stay unused.
         #expect(background.wait(timeout: .now() + 0.3) == .timedOut)
@@ -120,24 +159,23 @@ struct ScanPoolTests {
         #expect(activity.completed == 1024)
     }
 
-    @Test(
-        "Background helpers rejoin once foreground work is over",
-        .enabled(if: ScanPool.workerCount > 1))
+    @Test("Background helpers rejoin once foreground work is over")
     func backgroundRejoins() {
+        let pool = ScanPool.Workers(limit: Self.limit)
         let activity = Activity()
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let foreground = DispatchGroup()
-        DispatchQueue.global().async(group: foreground) {
-            ScanPool.perform(iterations: 1) { _ in
+        onOwnThread(group: foreground) {
+            ScanPool.perform(iterations: 1, workers: pool) { _ in
                 started.signal()
                 release.wait()
             }
         }
         started.wait()
         let background = DispatchGroup()
-        DispatchQueue.global().async(group: background) {
-            ScanPool.perform(iterations: 2048, priority: .background) { _ in
+        onOwnThread(group: background) {
+            ScanPool.perform(iterations: 2048, priority: .background, workers: pool) { _ in
                 // The first files hold on until a second worker is busy too; a serial scan never has one.
                 activity.lock.withLock {
                     activity.active += 1
@@ -162,17 +200,16 @@ struct ScanPoolTests {
         #expect(activity.peak >= 2)
     }
 
-    @Test(
-        "Foreground helpers wait for the places background work still holds",
-        .enabled(if: ScanPool.workerCount > 1))
+    @Test("Foreground helpers wait for the places background work still holds")
     func foregroundGetsHeldPlaces() {
+        let pool = ScanPool.Workers(limit: Self.limit)
         let holding = Activity()
         let gate = NSLock()
         gate.lock()
         let background = DispatchGroup()
-        DispatchQueue.global().async(group: background) {
+        onOwnThread(group: background) {
             // One chunk per worker, each held at its first file until the gate opens.
-            ScanPool.perform(iterations: ScanPool.workerCount * 128, priority: .background) { index in
+            ScanPool.perform(iterations: Self.limit * 128, priority: .background, workers: pool) { index in
                 guard index.isMultiple(of: 128) else { return }
                 holding.lock.withLock { holding.active += 1 }
                 gate.lock()
@@ -180,13 +217,13 @@ struct ScanPoolTests {
             }
         }
         let deadline = Date().addingTimeInterval(2)
-        while holding.lock.withLock({ holding.active }) < ScanPool.workerCount, Date() < deadline {
+        while holding.lock.withLock({ holding.active }) < Self.limit, Date() < deadline {
             Thread.sleep(forTimeInterval: 0.001)
         }
         let activity = Activity()
         let foreground = DispatchGroup()
-        DispatchQueue.global().async(group: foreground) {
-            ScanPool.perform(iterations: 1024) { _ in
+        onOwnThread(group: foreground) {
+            ScanPool.perform(iterations: 1024, workers: pool) { _ in
                 // The first files hold on until a second worker is busy too; a serial pass never has one.
                 activity.lock.withLock {
                     activity.active += 1
@@ -213,13 +250,15 @@ struct ScanPoolTests {
 
     @Test("Foreground and background jobs together share the limit and complete")
     func mixedPriorities() {
+        let pool = ScanPool.Workers(limit: Self.limit)
         let activity = Activity()
         DispatchQueue.concurrentPerform(iterations: 6) { job in
-            ScanPool.perform(iterations: 512, priority: job.isMultiple(of: 2) ? .background : .foreground) { _ in
+            let priority: ScanPool.Priority = job.isMultiple(of: 2) ? .background : .foreground
+            ScanPool.perform(iterations: 512, priority: priority, workers: pool) { _ in
                 activity.run()
             }
         }
         #expect(activity.completed == 6 * 512)
-        #expect(activity.peak <= ScanPool.workerCount)
+        #expect(activity.peak <= Self.limit)
     }
 }

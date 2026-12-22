@@ -1,8 +1,8 @@
 import Foundation
 
 /// A value of Swift Build's MessagePack dialect, with the byte range it was read from.
-struct PackNode {
-    enum Value {
+struct PackNode: Sendable {
+    enum Value: Sendable {
         case integer(Int64)
         /// Both `str` and `bin` payloads; Swift Build uses them interchangeably for text.
         case bytes([UInt8])

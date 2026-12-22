@@ -94,7 +94,7 @@ enum IndexStoreRelocator {
     /// begun keep their names.
     static func relocate(
         root: String, mapping: PathMapping, outcome: Outcome = Outcome(), listing: TreeListing? = nil,
-        isCancelled: @Sendable () -> Bool = { false }
+        isCancelled: @escaping @Sendable () -> Bool = { false }
     ) -> Outcome {
         var outcome = outcome
         let listing = listing ?? TreeListing(root: root)
@@ -105,60 +105,84 @@ enum IndexStoreRelocator {
 
         // A unit is named after a hash of its output path. Xcode passes a path relative to the build
         // directory, so its units keep their names; sourcekit-lsp passes an absolute one.
-        stores: for directory in listing.directories where (directory as NSString).lastPathComponent == "units" {
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
-            for (position, name) in names.enumerated() {
-                // The units renamed before a stop are still noted in the listing.
-                if position % 128 == 0, isCancelled() { break stores }
-                guard let dash = name.lastIndex(of: "-") else { continue }
-                let base = String(name[..<dash])
-                let path = directory + "/" + name
-                guard let data = FileManager.default.contents(atPath: path) else { continue }
-                var explained = false
-                // The name before the move: a hash of the source path in it has been replaced by now.
-                let oldName = mapping.reversing(in: name)
-                for candidate in outputPathCandidates(in: data, endingWith: base) {
-                    let old = mapping.reversing(in: candidate)
-                    guard unitName(forOutputPath: old) == oldName else { continue }
-                    explained = true
-                    // The folder of a precompiled header can have a number that the unit could
-                    // not take: the unit is named after the path the folder has now.
-                    let newPath = directory + "/" + unitName(forOutputPath: mapping.replacing(in: candidate))
-                    if newPath != path {
-                        // The units that depend on a module name its unit, and they are not written
-                        // again: the unit of a module is found under its old name as well.
-                        let isModule = !base.hasSuffix(".o")
-                        guard (isModule ? link(path, newPath) : rename(path, newPath)) == 0 else { break }
-                        outcome.renamedUnits += 1
-                        if isModule {
-                            outcome.linkedUnits += 1
-                            linked.append(newPath)
-                        } else {
-                            let origin = listed.removeValue(forKey: path) ?? path
-                            moved[origin] = newPath
-                            listed[newPath] = origin
-                        }
-                    }
-                    // The module step leaves the old name of a precompiled module as a link to the
-                    // new one. A compiler asks for the unit of the path it was given, the new one.
-                    if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) {
-                        let folder = (candidate as NSString).deletingLastPathComponent
-                        let renamed = target.hasPrefix("/") ? target : folder + "/" + target
-                        let linkPath = directory + "/" + unitName(forOutputPath: renamed)
-                        if link(newPath, linkPath) == 0 {
-                            outcome.linkedUnits += 1
-                            linked.append(linkPath)
-                        }
-                    }
-                    break
+        let stores = listing.directories.filter { ($0 as NSString).lastPathComponent == "units" }
+        let units: [(directory: String, name: String)] = stores.flatMap { directory in
+            ((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []).map { (directory, $0) }
+        }
+        // Reading the units and hashing their paths is what takes the time, and it changes nothing:
+        // it is done for all of them at once, and the renames one after the other.
+        let found = Slots<Found>(count: units.count)
+        ScanPool.perform(iterations: units.count) { index in
+            guard !isCancelled() else { return }
+            found.set(index, output(of: units[index].name, in: units[index].directory, mapping: mapping))
+        }
+        var renamedOnto: Set<String> = []
+        for (position, (unit, result)) in zip(units, found.all).enumerated() {
+            // The units renamed before a stop are still noted in the listing.
+            if position % 128 == 0, isCancelled() { break }
+            let (directory, name) = unit
+            let path = directory + "/" + name
+            // A unit renamed in place of this one replaced it, and what was read here is gone.
+            guard let result, !renamedOnto.contains(path) else { continue }
+            guard case .output(let candidate) = result else {
+                if case .unexplained = result { outcome.unexplainedUnits += 1 }
+                continue
+            }
+            // The folder of a precompiled header can have a number that the unit could not take:
+            // the unit is named after the path the folder has now.
+            let newPath = directory + "/" + unitName(forOutputPath: mapping.replacing(in: candidate))
+            if newPath != path {
+                // The units that depend on a module name its unit, and they are not written again:
+                // the unit of a module is found under its old name as well.
+                let isModule = !name[..<(name.lastIndex(of: "-") ?? name.endIndex)].hasSuffix(".o")
+                guard (isModule ? link(path, newPath) : rename(path, newPath)) == 0 else { continue }
+                renamedOnto.insert(newPath)
+                outcome.renamedUnits += 1
+                if isModule {
+                    outcome.linkedUnits += 1
+                    linked.append(newPath)
+                } else {
+                    let origin = listed.removeValue(forKey: path) ?? path
+                    moved[origin] = newPath
+                    listed[newPath] = origin
                 }
-                if !explained, mapping.pairs.contains(where: { data.range(of: Data($0.new.utf8)) != nil }) {
-                    outcome.unexplainedUnits += 1
+            }
+            // The module step leaves the old name of a precompiled module as a link to the new one.
+            // A compiler asks for the unit of the path it was given, the new one.
+            if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) {
+                let folder = (candidate as NSString).deletingLastPathComponent
+                let renamed = target.hasPrefix("/") ? target : folder + "/" + target
+                let linkPath = directory + "/" + unitName(forOutputPath: renamed)
+                if link(newPath, linkPath) == 0 {
+                    outcome.linkedUnits += 1
+                    linked.append(linkPath)
                 }
             }
         }
         listing.update(renamedFiles: moved, addedFiles: linked)
         return outcome
+    }
+
+    /// What a unit file says about its name.
+    private enum Found {
+        /// The output path, as the unit has it now, whose hash the unit was named after before the move.
+        case output(String)
+        /// The unit mentions a moved path, but none of its paths explains its name.
+        case unexplained
+        case nothing
+    }
+
+    private static func output(of name: String, in directory: String, mapping: PathMapping) -> Found {
+        guard let dash = name.lastIndex(of: "-") else { return .nothing }
+        let base = String(name[..<dash])
+        guard let data = FileManager.default.contents(atPath: directory + "/" + name) else { return .nothing }
+        // The name before the move: a hash of the source path in it has been replaced by now.
+        let oldName = mapping.reversing(in: name)
+        for candidate in outputPathCandidates(in: data, endingWith: base)
+        where unitName(forOutputPath: mapping.reversing(in: candidate)) == oldName {
+            return .output(candidate)
+        }
+        return mapping.pairs.contains(where: { data.range(of: Data($0.new.utf8)) != nil }) ? .unexplained : .nothing
     }
 
     /// Path-like strings in a unit file that end with the given file name. The unit stores its paths

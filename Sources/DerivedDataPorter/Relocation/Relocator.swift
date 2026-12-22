@@ -41,6 +41,29 @@ enum Relocator {
     struct RecordedPatch {
         let stamp: FileStamp
         let entry: ScanIndex.Entry
+        /// Whether the final check's search found nothing right after patching, while the file
+        /// was at hand: then that check need not read it again unless it changed since.
+        var isChecked = false
+    }
+
+    /// What the final check looks for in a file patched at the places a seed index recorded, for
+    /// `patchTree` to look right after patching it. See `leftovers` for when it may be passed.
+    struct RecordedCheck {
+        let patterns: [BytePattern]
+        let packed: [PackedStrings.Pattern]
+        let packedHitsHold: Bool
+
+        /// Whether a pattern occurs around the places `entry` recorded in `file`, and around the
+        /// replacements written there, which reach `reach` bytes.
+        func finds(in file: String, entry: ScanIndex.Entry, reach: Int) -> Bool {
+            let found = try? withMappedFile(at: file) { bytes in
+                FilePatcher.contains(patterns, near: entry.candidates, reach: reach, in: bytes)
+                    || PackedStrings.mayOccur(in: file)
+                        && !PackedStrings.matches(of: packed, in: bytes, hits: packedHitsHold ? entry.packedHits : nil)
+                            .isEmpty
+            }
+            return found == true
+        }
     }
 
     /// Replaces the old paths in every file and symlink below `root`, and the hashes of old paths
@@ -58,11 +81,15 @@ enum Relocator {
     /// may have been run, and then they are replaced by patched clones instead of written to.
     /// Files it renames are noted in `listing`, which lists `root` otherwise.
     ///
+    /// With `check`, each file patched at recorded places is looked at for what the final check
+    /// looks for right away, while its pages are still at hand.
+    ///
     /// Once `monitor` is cancelled, the files not yet begun are left as they are.
     @discardableResult
     static func patchTree(
         at root: String, mapping: PathMapping, tally: Tally, renewingSignedCode: Bool = false,
-        index: ScanIndex? = nil, sourceRoot: String? = nil, listing: TreeListing? = nil, monitor: Monitor = .none
+        index: ScanIndex? = nil, sourceRoot: String? = nil, listing: TreeListing? = nil,
+        check: RecordedCheck? = nil, monitor: Monitor = .none
     ) -> PatchedTree {
         let listing = listing ?? TreeListing(root: root)
         let files = listing.files
@@ -70,10 +97,11 @@ enum Relocator {
         let patterns = mapping.bytePatterns
         let packed = PackedStrings.patterns(for: mapping.pairs.filter { $0.old != $0.new })
         let scanIndex = index.flatMap { $0.supports(patterns + hashes.patterns) ? $0 : nil }
+        let reach = (patterns.map(\.new.count) + hashes.patterns.map(\.new.count)).max() ?? 0
         let job = FileJob(
             patterns: patterns, hashes: hashes, packed: packed,
             packedHitsHold: scanIndex?.supports(packed: packed) == true, renewingSignedCode: renewingSignedCode,
-            tally: tally)
+            check: check, reach: reach, tally: tally)
         let stamps = Slots<FileStamp>(count: files.count)
         let recorded = Slots<RecordedPatch>(count: files.count)
         let counter = Monitor.Counter("files", total: files.count, monitor: monitor)
@@ -126,7 +154,7 @@ enum Relocator {
         for ((file, patch), name) in zip(zip(files, recorded.all), renameList) {
             if let patch { result.recorded[name ?? file] = patch }
         }
-        result.reach = (patterns.map(\.new.count) + hashes.patterns.map(\.new.count)).max() ?? 0
+        result.reach = reach
         return result
     }
 
@@ -146,6 +174,8 @@ enum Relocator {
         /// Whether the seed index recorded what `packed` are searched by.
         let packedHitsHold: Bool
         let renewingSignedCode: Bool
+        let check: RecordedCheck?
+        let reach: Int
         let tally: Tally
 
         /// `known` is the seed index's record of the file, and the file's state, if it is as indexed.
@@ -185,7 +215,9 @@ enum Relocator {
             guard replaced > 0 else { return FileStamp(path: file).map { .untouched($0) } ?? .done }
             // Coverage data is written again elsewhere in the file than at the recorded places.
             guard let entry, !entry.hasCoverageData, let stamp = FileStamp(path: file) else { return .done }
-            return .recorded(RecordedPatch(stamp: stamp, entry: entry))
+            // Stamped before the look: a change after the stamp makes the final check read the file again.
+            let isChecked = check.map { !$0.finds(in: file, entry: entry, reach: reach) } ?? false
+            return .recorded(RecordedPatch(stamp: stamp, entry: entry, isChecked: isChecked))
         }
     }
 
@@ -229,7 +261,8 @@ enum Relocator {
     /// places the seed index recorded, and around the replacements written there, which reach
     /// `reach` bytes. Pass those only if each of `patterns` begins with a recorded pattern, so
     /// that it cannot occur anywhere else; and pass `packedHitsHold` only if the index recorded
-    /// what each of `packed` is searched by.
+    /// what each of `packed` is searched by. One that `patchTree` already checked with the same
+    /// `patterns`, `packed` and `packedHitsHold` is not read again.
     static func leftovers(
         at root: String, patterns: [BytePattern], packed: [PackedStrings.Pattern] = [],
         untouched: [String: FileStamp] = [:], recorded: [String: RecordedPatch] = [:], reach: Int = 0,
@@ -238,6 +271,7 @@ enum Relocator {
     ) -> [String] {
         let files = (listing ?? TreeListing(root: root)).files
         let tally = Tally()
+        let check = RecordedCheck(patterns: patterns, packed: packed, packedHitsHold: packedHitsHold)
         let counter = Monitor.Counter("leftovers", total: files.count, monitor: monitor)
         ScanPool.perform(iterations: files.count) { index in
             guard counter.begin() else { return }
@@ -245,14 +279,7 @@ enum Relocator {
             let file = files[index]
             if let stamp = untouched[file], stamp == FileStamp(path: file) { return }
             if let patch = recorded[file], patch.stamp == FileStamp(path: file) {
-                let found = try? withMappedFile(at: file) { bytes in
-                    FilePatcher.contains(patterns, near: patch.entry.candidates, reach: reach, in: bytes)
-                        || PackedStrings.mayOccur(in: file)
-                            && !PackedStrings.matches(
-                                of: packed, in: bytes, hits: packedHitsHold ? patch.entry.packedHits : nil
-                            ).isEmpty
-                }
-                if found == true { tally.note(file) }
+                if !patch.isChecked, check.finds(in: file, entry: patch.entry, reach: reach) { tally.note(file) }
                 return
             }
             if !includesProfiles, CoverageData.isProfile(fileAt: file) { return }

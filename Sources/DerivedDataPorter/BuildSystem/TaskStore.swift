@@ -1,8 +1,8 @@
 import Foundation
 
 /// The tasks of one build description, as far as their signatures need them.
-struct TaskStore {
-    struct Task {
+struct TaskStore: Sendable {
+    struct Task: Sendable {
         /// What the task does and to which files, as the build system names it.
         let ruleInfo: [String]
         /// The rule info joined by spaces; equals the `description` of the llbuild command.

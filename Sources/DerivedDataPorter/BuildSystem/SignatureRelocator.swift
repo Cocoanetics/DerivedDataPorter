@@ -43,22 +43,37 @@ enum SignatureRelocator {
             let old = new.mapped { mapping.reversing(in: $0) }
             let store = try? TaskStore(contentsOf: directory + "/task-store.msgpack")
 
-            for (newCommand, oldCommand) in zip(new.commands, old.commands) {
+            // Each signature is computed on its own, all of them at once; they are taken in order,
+            // where the first command of a rule that explains its signature wins.
+            let known = updates
+            let computed = Slots<UInt64>(count: new.commands.count)
+            ScanPool.perform(iterations: new.commands.count) { index in
+                let newCommand = new.commands[index]
                 let key = "C" + newCommand.name
-                guard let actual = stored[key] else { continue }
-                toolOfRule[key] = newCommand.tool
-                guard updates[key] == nil else { continue }
+                guard let actual = stored[key], known[key] == nil else { return }
                 let tasks = (store?.byDescription[newCommand.description] ?? []).compactMap { store?.tasks[$0] }
                 if let signature = commandSignature(
-                    old: oldCommand, new: newCommand, stored: actual, tasks: tasks, store: store, mapping: mapping)
+                    old: old.commands[index], new: newCommand, stored: actual, tasks: tasks, store: store,
+                    mapping: mapping)
                 {
-                    updates[key] = signature
+                    computed.set(index, signature)
                 }
             }
-            for (key, actual) in stored where key.hasPrefix("N") && updates[key] == nil {
-                let name = String(key.dropFirst())
-                if actual == old.nodeSignature(mapping.reversing(in: name)) { updates[key] = new.nodeSignature(name) }
+            for (newCommand, signature) in zip(new.commands, computed.all) {
+                let key = "C" + newCommand.name
+                guard stored[key] != nil else { continue }
+                toolOfRule[key] = newCommand.tool
+                if updates[key] == nil { updates[key] = signature }
             }
+            let nodes = stored.filter { $0.key.hasPrefix("N") && updates[$0.key] == nil }.map { $0 }
+            let renewed = Slots<UInt64>(count: nodes.count)
+            ScanPool.perform(iterations: nodes.count) { index in
+                let (key, actual) = nodes[index]
+                let name = String(key.dropFirst())
+                guard actual == old.nodeSignature(mapping.reversing(in: name)) else { return }
+                renewed.set(index, new.nodeSignature(name))
+            }
+            for (node, signature) in zip(nodes, renewed.all) where signature != nil { updates[node.key] = signature }
         }
 
         var outcome = Outcome()
