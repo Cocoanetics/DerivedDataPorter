@@ -469,7 +469,11 @@ struct RelocationTests {
             let world = World(root: root)
             try world.make()
             let priority = RelocationPriority(qos: .background, maximumWorkers: 1)
-            let original = qos_class_self()
+            #expect(pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, -5) == 0)
+            var relativePriority: Int32 = 0
+            var original = qos_class_self()
+            #expect(pthread_get_qos_class_np(pthread_self(), &original, &relativePriority) == 0)
+            #expect(relativePriority == -5)
             let report = try world.relocation().run(
                 priority: priority,
                 progress: { step, _, _ in
@@ -479,7 +483,10 @@ struct RelocationTests {
                     }
                 })
             #expect(report.isComplete)
-            #expect(qos_class_self() == original)
+            var restored = qos_class_self()
+            #expect(pthread_get_qos_class_np(pthread_self(), &restored, &relativePriority) == 0)
+            #expect(restored == original)
+            #expect(relativePriority == -5)
             priority.raise(to: .userInteractive)
             #expect(priority.qos == .userInitiated)
 
@@ -489,7 +496,9 @@ struct RelocationTests {
             }
             cancelled.raise(to: .userInitiated)
             #expect(cancelled.qos == .background)
-            #expect(qos_class_self() == original)
+            #expect(pthread_get_qos_class_np(pthread_self(), &restored, &relativePriority) == 0)
+            #expect(restored == original)
+            #expect(relativePriority == -5)
         }
     }
 

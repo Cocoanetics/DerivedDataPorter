@@ -124,11 +124,13 @@ public struct Relocation: Sendable {
         isCancelled: @escaping @Sendable () -> Bool = { false },
         progress: @escaping @Sendable (_ step: String, _ completed: Int, _ total: Int?) -> Void = { _, _, _ in }
     ) throws -> Report {
-        let originalQoS = qos_class_self()
+        var originalRelativePriority: Int32 = 0
+        var originalQoS = qos_class_self()
+        pthread_get_qos_class_np(pthread_self(), &originalQoS, &originalRelativePriority)
         if let priority { pthread_set_qos_class_self_np(priority.qos.rawValue, 0) }
         defer {
             priority?.finish()
-            if priority != nil { pthread_set_qos_class_self_np(originalQoS, 0) }
+            if priority != nil { pthread_set_qos_class_self_np(originalQoS, originalRelativePriority) }
         }
         let monitor = Monitor(isCancelled: isCancelled, progress: progress, scheduling: priority)
         var report = Report()
