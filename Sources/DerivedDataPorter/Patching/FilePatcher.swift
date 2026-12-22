@@ -225,7 +225,8 @@ enum FilePatcher {
     private static func groups(of patterns: [BytePattern]) -> [Group] {
         let headLength = 8
         var groups: [Group] = []
-        for pattern in patterns {
+        // The matches of a file hold its patterns, and the file is patched on one thread of many.
+        for pattern in patterns.map({ $0.unshared() }) {
             let head = Array(pattern.old.prefix(headLength))
             if head.count == headLength, let index = groups.firstIndex(where: { $0.needle.starts(with: head) }) {
                 let common = zip(groups[index].needle, pattern.old).prefix { $0 == $1 }.count

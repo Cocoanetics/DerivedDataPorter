@@ -130,4 +130,17 @@ struct NeighbourPatternTests {
         #expect(
             replaced([0xd9, 24] + bytes("/work/AppAShared/include")) == [0xd9, 24] + bytes("/work/AppAShared/include"))
     }
+
+    @Test("An unshared copy is the same pattern in arrays of its own")
+    func unshared() {
+        let pattern = BytePattern(
+            old: bytes("a/"), new: bytes("b/"), context: .relativePath(after: [bytes("scratch/")], inside: ["/pool/a"]),
+            siblings: .init(ofOld: [bytes("Shared")], ofNew: [bytes("Shared")]))
+        let copy = pattern.unshared()
+        #expect(copy.old == pattern.old && copy.new == pattern.new)
+        #expect(copy.context == pattern.context && copy.siblings == pattern.siblings)
+        func address(_ array: [UInt8]) -> UnsafePointer<UInt8>? { array.withUnsafeBufferPointer(\.baseAddress) }
+        #expect(address(copy.old) != address(pattern.old))
+        #expect(address(copy.new) != address(pattern.new))
+    }
 }
