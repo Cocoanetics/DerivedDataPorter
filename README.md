@@ -229,9 +229,13 @@ process-wide worker limit.
 ## Development
 
 `ddporter --version` prints the package's release version. Its single source is
-`PorterVersion.current` in `Sources/DerivedDataPorter/PorterVersion.swift`; update it before
-tagging a release, using the same string for the tag (without a `v` prefix). CI also runs on
-release tags and checks the built tool's version against the tag to catch a missed update.
+`PorterVersion.current` in `Sources/DerivedDataPorter/PorterVersion.swift`. To prepare a release,
+update and commit that value, then run `Scripts/tag-release.sh <major.minor.patch>` with the
+intended version (without a `v` prefix). The script checks the version in the commit being
+tagged and refuses a mismatch before creating a local annotated tag; it does not push.
+Use this helper instead of creating release tags directly. CI also checks published tags
+against the built tool's version as a backstop, but that check happens after publication
+and cannot prevent a mismatched tag from becoming available to SwiftPM.
 
 ```
 swift test                 # the unit tests, a second or two
