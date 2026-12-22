@@ -184,16 +184,22 @@ public struct Relocation: Sendable {
         // The one walk through the folder. Each step below that renames, adds or removes something
         // notes it in the listing, so that the steps after it need not walk the folder again. At the
         // same time the seed is walked, after the clone, for the files that are still as indexed.
-        // What was cloned just now has never run. A folder that was there already may have.
-        let validating = clones ? index : nil
+        // What was cloned just now has never run. A folder that was there already may have. An index
+        // that misses a pattern is not used, and the seed is not walked for it.
+        let indexed = mapping.bytePatterns + mapping.hashes.patterns
+        let validating = clones ? index.flatMap { $0.supports(indexed) ? $0 : nil } : nil
         let listed = Slots<TreeListing>(count: 1)
         let validated = Slots<ScanIndex>(count: 1)
+        // Each walk takes a place of the relocation: under a cap of one they run one after the other.
         DispatchQueue.concurrentPerform(iterations: validating == nil ? 1 : 2) { walk in
-            if walk == 0 {
-                listed.set(0, TreeListing(root: newDerivedData))
-            } else if let validating {
-                validated.set(0, validating.validated(against: oldDerivedData))
+            let run = {
+                if walk == 0 {
+                    listed.set(0, TreeListing(root: newDerivedData))
+                } else if let validating {
+                    validated.set(0, validating.validated(against: oldDerivedData))
+                }
             }
+            if let priority { priority.withPlace(run) } else { run() }
         }
         let listing = listed.all[0] ?? TreeListing(root: newDerivedData)
         finish("listing")
