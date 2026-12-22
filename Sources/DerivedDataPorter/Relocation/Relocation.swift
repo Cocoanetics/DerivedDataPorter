@@ -414,6 +414,8 @@ extension Relocation {
                         + (modules.fromOldSources == 0
                             ? "" : " (\(modules.fromOldSources) from sources of the old worktree)")
                         + ", \(modules.unchanged) unchanged, \(modules.renamedModules) precompiled modules renamed"
+                        + (modules.derivedMaps == 0
+                            ? "" : " (\(modules.derivedMaps) module maps derived without the driver)")
                         + (notNeeded.isEmpty ? "" : "; not needed: " + notNeeded.joined(separator: ", "))
                         + (leftAlone.isEmpty ? "" : "; left alone: " + leftAlone.joined(separator: ", "))
             var lines = [
