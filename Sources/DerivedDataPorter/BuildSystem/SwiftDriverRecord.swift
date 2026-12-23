@@ -89,10 +89,16 @@ enum SwiftDriverRecord {
     }
 
     /// Replaces the arguments hash in every build record whose stored hash the old paths reproduce.
+    ///
+    /// A build folder keeps a plan for every kind of build that ran in it, `swift build` and
+    /// `swift build --build-tests` for one, and each plan names the same records with arguments
+    /// of its own (`-enable-testing`). Only the plan of the build that wrote a record gives its
+    /// hash, so a record is offered the hashes of every plan that names it.
     static func relocate(buildData: String, mapping: PathMapping) -> Outcome {
-        var outcome = Outcome()
-        var seen: Set<String> = []
-        let entries = (try? FileManager.default.contentsOfDirectory(atPath: buildData)) ?? []
+        var hashes: [String: [(old: String, new: String)]] = [:]
+        var records: [String] = []
+        var unhashed: Set<String> = []
+        let entries = ((try? FileManager.default.contentsOfDirectory(atPath: buildData)) ?? []).sorted()
         for entry in entries where entry.hasSuffix(".xcbuilddata") {
             guard let store = try? TaskStore(contentsOf: buildData + "/" + entry + "/task-store.msgpack") else {
                 continue
@@ -104,22 +110,36 @@ enum SwiftDriverRecord {
                 else { continue }
                 let arguments = Array(all[(separator + 2)...])
                 let directory = (all[mapIndex + 1] as NSString).deletingLastPathComponent
-                let records = ((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [])
+                let named = ((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [])
                     .filter { $0.hasSuffix(".priors") }
                     .map { directory + "/" + $0 }
-                for record in records where seen.insert(record).inserted {
-                    guard let new = argumentsHash(arguments),
-                        let old = argumentsHash(arguments.map { mapping.reversing(in: $0) })
-                    else {
-                        outcome.unexplained += 1
-                        continue
-                    }
-                    if new == old { continue }
-                    let patched =
-                        (try? FilePatcher.patch(
-                            fileAt: record, patterns: [BytePattern(old: Array(old.utf8), new: Array(new.utf8))])) ?? 0
-                    if patched > 0 { outcome.rewritten += 1 } else { outcome.unexplained += 1 }
+                guard let new = argumentsHash(arguments),
+                    let old = argumentsHash(arguments.map { mapping.reversing(in: $0) })
+                else {
+                    unhashed.formUnion(named)
+                    continue
                 }
+                for record in named {
+                    if hashes[record] == nil { records.append(record) }
+                    if hashes[record, default: []].contains(where: { $0.old == old }) { continue }
+                    hashes[record, default: []].append((old, new))
+                }
+            }
+        }
+        var outcome = Outcome()
+        outcome.unexplained = unhashed.subtracting(records).count
+        for record in records {
+            let offered = hashes[record] ?? []
+            let patterns = offered.filter { $0.old != $0.new }.map {
+                BytePattern(old: Array($0.old.utf8), new: Array($0.new.utf8))
+            }
+            // A plan whose arguments name no moved path explains a record that keeps its hash.
+            guard !patterns.isEmpty else { continue }
+            let patched = (try? FilePatcher.patch(fileAt: record, patterns: patterns)) ?? 0
+            if patched > 0 {
+                outcome.rewritten += 1
+            } else if patterns.count == offered.count {
+                outcome.unexplained += 1
             }
         }
         return outcome
