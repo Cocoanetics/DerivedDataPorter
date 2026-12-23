@@ -180,17 +180,34 @@ public struct Relocation: Sendable {
         mapping.resizedFolders = renumbered.resized
         if !headers.folders.isEmpty || headers.unexplained > 0 { finish("headers") }
         try begin("listing")
+        let index = indexURL.flatMap { try? Data(contentsOf: $0) }.flatMap { try? ScanIndex(data: $0) }
         // The one walk through the folder. Each step below that renames, adds or removes something
-        // notes it in the listing, so that the steps after it need not walk the folder again.
-        let listing = TreeListing(root: newDerivedData)
+        // notes it in the listing, so that the steps after it need not walk the folder again. At the
+        // same time the seed is walked, after the clone, for the files that are still as indexed.
+        // What was cloned just now has never run. A folder that was there already may have. An index
+        // that misses a pattern is not used, and the seed is not walked for it.
+        let indexed = mapping.bytePatterns + mapping.hashes.patterns
+        let validating = clones ? index.flatMap { $0.supports(indexed) ? $0 : nil } : nil
+        let listed = Slots<TreeListing>(count: 1)
+        let validated = Slots<ScanIndex>(count: 1)
+        // Each walk takes a place of the relocation: under a cap of one they run one after the other.
+        DispatchQueue.concurrentPerform(iterations: validating == nil ? 1 : 2) { walk in
+            let run = {
+                if walk == 0 {
+                    listed.set(0, TreeListing(root: newDerivedData))
+                } else if let validating {
+                    validated.set(0, validating.validated(against: oldDerivedData))
+                }
+            }
+            if let priority { priority.withPlace(run) } else { run() }
+        }
+        let listing = listed.all[0] ?? TreeListing(root: newDerivedData)
         finish("listing")
         try begin("caches")
         let dropped = IndexStoreRelocator.dropCaches(
             root: newDerivedData, mapping: mapping, listing: listing, scheduling: priority)
         finish("caches")
         try monitor.checkCancellation()
-        // What was cloned just now has never run. A folder that was there already may have.
-        let index = indexURL.flatMap { try? Data(contentsOf: $0) }.flatMap { try? ScanIndex(data: $0) }
         // The check looks for the paths themselves, absolute, relative to a folder above them and
         // packed, which is what it promises, not for the shorter patterns derived from them.
         let moved = Array(mapping.pairs.prefix(movedPaths))
@@ -201,7 +218,7 @@ public struct Relocation: Sendable {
         // a file passed them, the patched files are looked at only there, right after each is patched.
         let patched = Relocator.patchTree(
             at: newDerivedData, mapping: mapping, tally: tally, renewingSignedCode: !clones,
-            index: clones ? index : nil, sourceRoot: oldDerivedData, listing: listing,
+            index: validated.all[0], sourceRoot: oldDerivedData, listing: listing,
             check: verifiesAll
                 ? nil : Relocator.RecordedCheck(patterns: searched, packed: packed, packedHitsHold: packedHitsHold),
             monitor: monitor)
@@ -260,7 +277,7 @@ public struct Relocation: Sendable {
         finish("index")
         try begin("directories")
         report.restoredDirectoryTimes = Relocator.restoreDirectoryTimes(
-            from: oldDerivedData, to: newDerivedData, mapping: mapping, listing: listing)
+            from: oldDerivedData, to: newDerivedData, mapping: mapping, listing: listing, scheduling: priority)
         finish("directories")
         try monitor.checkCancellation()
         report.patchDuration = Date().timeIntervalSince(patchStart)

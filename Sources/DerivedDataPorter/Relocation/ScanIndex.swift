@@ -39,6 +39,8 @@ struct ScanIndex: Sendable {
     let packed: Set<Data>
     /// By path relative to the root, beginning with "/".
     let files: [String: Entry]
+    /// The seed that `files` were checked against, see `validated(against:)`.
+    private(set) var validatedRoot: String?
 
     /// Whether every occurrence of the requested patterns is among the recorded ones.
     func supports(_ requested: [BytePattern]) -> Bool {
@@ -56,13 +58,36 @@ struct ScanIndex: Sendable {
         searched.allSatisfy { pattern in patterns.contains { pattern.old.starts(with: $0) } }
     }
 
-    /// The entry of `file` below `root`, which `clonedAs` is its path now, if the file in the seed
-    /// is as it was when indexed and the clone is still as it was cloned. Also the clone's stamp.
-    func entry(for file: String, clonedAs path: String, root: String, sourceRoot: String) -> (Entry, FileStamp)? {
-        guard file.hasPrefix(root + "/") else { return nil }
+    /// The index with only the entries of the files that are in `sourceRoot` as they were indexed.
+    /// A clone of the seed taken before this holds in those files what the index recorded.
+    ///
+    /// The seed is walked once instead of each of its files being looked up on its own: the walk
+    /// learns their states anyway, and a lookup each took a sixth of a relocation's file work.
+    func validated(against sourceRoot: String) -> ScanIndex {
+        guard validatedRoot != sourceRoot else { return self }
+        var kept: [String: Entry] = [:]
+        kept.reserveCapacity(files.count)
+        if let stream = fts_open([strdup(sourceRoot), nil], FTS_PHYSICAL | FTS_NOCHDIR, nil) {
+            defer { fts_close(stream) }
+            while let found = fts_read(stream) {
+                guard Int32(found.pointee.fts_info) == FTS_F, let info = found.pointee.fts_statp else { continue }
+                let relative = String(String(cString: found.pointee.fts_path).dropFirst(sourceRoot.count))
+                if let entry = files[relative], entry.stamp == FileStamp(info.pointee) { kept[relative] = entry }
+            }
+        }
+        var result = ScanIndex(patterns: patterns, packed: packed, files: kept)
+        result.validatedRoot = sourceRoot
+        return result
+    }
+
+    /// The entry of `file` below `root`, which `clonedAs` is its path now, if the clone is still as it
+    /// was cloned. Also the clone's stamp, which is `cloned` if the caller knows it. Only for an index
+    /// `validated(against:)` the seed that `root` is a clone of.
+    func entry(for file: String, clonedAs path: String, root: String, cloned: FileStamp? = nil) -> (Entry, FileStamp)? {
+        guard validatedRoot != nil, file.hasPrefix(root + "/") else { return nil }
         let relative = String(file.dropFirst(root.count))
-        guard let entry = files[relative], entry.stamp == FileStamp(path: sourceRoot + relative),
-            let clone = FileStamp(path: path), clone.size == entry.stamp.size, clone.modified == entry.stamp.modified
+        guard let entry = files[relative], let clone = cloned ?? FileStamp(path: path),
+            clone.size == entry.stamp.size, clone.modified == entry.stamp.modified
         else { return nil }
         return (entry, clone)
     }

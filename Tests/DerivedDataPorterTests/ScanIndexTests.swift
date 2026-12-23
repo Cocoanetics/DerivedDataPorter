@@ -18,8 +18,10 @@ struct ScanIndexTests {
             let index = ScanIndex.capture(root: source, patterns: mapping.bytePatterns)
             try Relocator.clone(from: source, to: clone)
             func entry(_ name: String) -> ScanIndex.Entry? {
-                index.entry(for: clone + name, clonedAs: clone + name, root: clone, sourceRoot: source)?.0
+                index.validated(against: source).entry(for: clone + name, clonedAs: clone + name, root: clone)?.0
             }
+            // Only an index checked against the seed knows which of its files are still as indexed.
+            #expect(index.entry(for: clone + "/present", clonedAs: clone + "/present", root: clone) == nil)
             #expect(entry("/absent")?.candidates == [])
             #expect(entry("/present")?.candidates.first == 0)
             #expect(index.supports([pattern]))

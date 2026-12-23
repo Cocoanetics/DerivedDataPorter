@@ -367,8 +367,11 @@ struct FilePatcherTests {
             try write("3", to: folder + "/cache/v1/data.mdb")
             try write("4", to: folder + "/cache/v10/keep.mdb")
             try write("5", to: folder + "/gone/five.txt")
+            try write("7", to: folder + "/b/seven.txt")
             try FileManager.default.createSymbolicLink(atPath: folder + "/a/link", withDestinationPath: "two.txt")
             let listing = TreeListing(root: folder)
+            #expect(listing.stamps.count == listing.files.count)
+            #expect(zip(listing.files, listing.stamps).allSatisfy { $1 != nil && $1 == FileStamp(path: $0) })
 
             #expect(rename(folder + "/a/one.txt", folder + "/a/uno.txt") == 0)
             // A file that takes the place of another, and a file whose old name is a link now.
@@ -391,6 +394,10 @@ struct FilePatcherTests {
                 addedFiles: [folder + "/a/dos.txt", folder + "/a/link"],
                 addedSymlinks: [folder + "/cache/v10/keep.mdb"])
             expectCurrent(listing, root: folder)
+            // What was renamed or added since the walk has no state from it; the rest keep theirs.
+            let stamped = zip(listing.files, listing.stamps).compactMap { file, stamp in stamp.map { (file, $0) } }
+            #expect(stamped.map(\.0) == [folder + "/b/seven.txt"])
+            #expect(stamped.allSatisfy { $1 == FileStamp(path: $0) })
         }
     }
 }

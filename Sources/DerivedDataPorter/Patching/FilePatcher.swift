@@ -502,6 +502,10 @@ struct FileStamp: Codable, Equatable, Sendable {
     init?(path: String) {
         var info = stat()
         guard lstat(path, &info) == 0 else { return nil }
+        self.init(info)
+    }
+
+    init(_ info: stat) {
         inode = UInt64(info.st_ino)
         size = Int64(info.st_size)
         modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
@@ -515,6 +519,9 @@ struct FileStamp: Codable, Equatable, Sendable {
 /// here, so that the steps after them see the tree as it is without walking it again.
 final class TreeListing {
     private(set) var files: [String] = []
+    /// The state of each of `files` when the tree was walked, which the walk learns anyway. A file
+    /// renamed or added since, or renamed in place of a listed one, has none.
+    private(set) var stamps: [FileStamp?] = []
     private(set) var symlinks: [String] = []
     private(set) var directories: [String] = []
 
@@ -530,7 +537,9 @@ final class TreeListing {
                 } else {
                     directories.append(path)
                 }
-            case FTS_F: files.append(path)
+            case FTS_F:
+                files.append(path)
+                stamps.append(entry.pointee.fts_statp.map { FileStamp($0.pointee) })
             case FTS_SL, FTS_SLNONE: symlinks.append(path)
             default: break
             }
@@ -549,17 +558,27 @@ final class TreeListing {
             !removed.contains(path) && !removedTrees.contains(path) && !trees.contains(where: path.hasPrefix)
         }
         let linked = Set(addedSymlinks)
-        var kept = files.compactMap { keeps($0) ? renamed[$0] ?? $0 : nil }
-        if !linked.isEmpty { kept.removeAll(where: linked.contains) }
-        kept += addedFiles + renamed.values
+        let filed = Set(addedFiles).union(renamed.values)
+        var kept: [(path: String, stamp: FileStamp?)] = []
+        kept.reserveCapacity(files.count + filed.count)
+        for (file, stamp) in zip(files, stamps) where keeps(file) {
+            if let name = renamed[file] {
+                kept.append((name, nil))
+            } else {
+                // A file renamed in place of a listed one is not the file that was walked.
+                kept.append((file, filed.contains(file) ? nil : stamp))
+            }
+        }
+        if !linked.isEmpty { kept.removeAll { linked.contains($0.path) } }
+        kept += (addedFiles + renamed.values).map { ($0, nil) }
         if !renamed.isEmpty || !addedFiles.isEmpty {
             // A file renamed in place of another one replaced it.
             var seen: Set<String> = []
             seen.reserveCapacity(kept.count)
-            kept = kept.filter { seen.insert($0).inserted }
+            kept = kept.filter { seen.insert($0.path).inserted }
         }
-        files = kept
-        let filed = Set(addedFiles).union(renamed.values)
+        files = kept.map(\.path)
+        stamps = kept.map(\.stamp)
         symlinks = symlinks.filter { keeps($0) && !filed.contains($0) && !linked.contains($0) } + addedSymlinks
         if !removed.isEmpty || !removedTrees.isEmpty { directories.removeAll { !keeps($0) } }
     }
