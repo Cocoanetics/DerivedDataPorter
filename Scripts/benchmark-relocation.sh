@@ -157,7 +157,7 @@ for (( number = 1; number <= ${#porters}; number++ )); do
                 (cd "${dest[1]}" && swift build ${=BUILD_ARGUMENTS---build-tests} --scratch-path "${dest[2]}" \
                     > "$log.build" 2>&1) || true
                 compiled=$(find "${dest[2]}" -path '*/Objects-normal/*' -name '*.dia' -newer "$log.built" \
-                    | while read -r dia; do [[ -e ${dia%.dia}.o ]] && echo; done | wc -l | tr -d ' ')
+                    | while read -r dia; do if [[ -e ${dia%.dia}.o ]]; then echo; fi; done | wc -l | tr -d ' ')
             fi
             wall=$(awk '/ real /{print $1}' "$log.time")
             rss=$(awk '/maximum resident set size/{printf "%.2f", $1 / 1073741824}' "$log.time")
