@@ -128,7 +128,7 @@ for (( number = 1; number <= ${#porters}; number++ )); do
                 # alone that comes out as it was, but writes a source's diagnostics every time: count
                 # those that stand beside an object file.
                 touch "$log.built"
-                (cd "${dest[1]}" && swift build ${=BUILD_ARGUMENTS:---build-tests} --scratch-path "${dest[2]}" \
+                (cd "${dest[1]}" && swift build ${=BUILD_ARGUMENTS---build-tests} --scratch-path "${dest[2]}" \
                     > "$log.build" 2>&1) || true
                 compiled=$(find "${dest[2]}" -path '*/Objects-normal/*' -name '*.dia' -newer "$log.built" \
                     | while read -r dia; do [[ -e ${dia%.dia}.o ]] && echo; done | wc -l | tr -d ' ')
