@@ -38,7 +38,8 @@ enum ModuleRelocator {
         var skipped: [String: [String]] = [:]
         /// What the compiler said about targets that could not be planned or emitted.
         var notes: [String] = []
-        /// How long the parts of the step took, in the order they ran.
+        /// How long the parts of the step took, in the order they ran. Modules are emitted while
+        /// other targets are still planned; `emitting` is how long that went on after planning.
         var durations: [(part: String, duration: TimeInterval)] = []
 
         mutating func add(_ other: Outcome) {
@@ -84,7 +85,7 @@ enum ModuleRelocator {
         }
 
         // 1. Which targets the step is for, and what the driver plans for them at the new place.
-        // All builds go through each part together: a part takes as long as its longest compiler run.
+        // All builds go through each part together.
         var builds: [Build] = []
         var wanted: [(build: Int, target: Target, emits: Bool)] = []
         for folder in buildData {
@@ -148,20 +149,49 @@ enum ModuleRelocator {
                 sources == nil || sources?.missing != nil ? [] : oldMap.map { Set(modulePaths(in: $0.data).values) }
             })
         let planned = Slots<Planned>(count: items.count)
+        let plannedAt = Slots<Date>(count: items.count)
+        // 2 and 3 for a target that emits its module, as soon as it is planned and on the thread that
+        // planned it: its precompiled modules under their new names, then its module, while every
+        // module it imports is still the one of the old build. Nothing that the other driver runs
+        // read changes with that, and a module job takes longer than a driver run: emitting is over
+        // when the longest one is, not that long after the last driver run.
+        let renamer = Renamer(root: root)
+        let emitted = Slots<Emitted>(count: items.count)
         func runDrivers(for indices: [Int]) {
             ScanPool.concurrentPerform(iterations: indices.count, scheduling: scheduling) { position in
                 guard !isCancelled() else { return }
                 let index = indices[position]
                 let item = items[index]
                 guard let sources = prepared[index] else { return }
-                planned.set(
-                    index,
-                    plan(
-                        item.target, sources: sources, emits: item.emits, searchPaths: searchPaths[item.build],
-                        scratch: scratch + "/\(index)"))
+                let result = plan(
+                    item.target, sources: sources, emits: item.emits, searchPaths: searchPaths[item.build],
+                    scratch: scratch + "/\(index)")
+                planned.set(index, result)
+                plannedAt.set(index, Date())
+                guard case .plan(let plan) = result, plan.emits, plan.job != nil, plan.obstacle == nil,
+                    !isCancelled()
+                else { return }
+                let module = emitModule(
+                    plan, renamer: renamer, records: records[item.build], root: root, oldPath: oldPath)
+                emitted.set(index, module)
             }
         }
-        runDrivers(for: items.indices.filter { driven[$0] })
+        // The targets whose module is emitted again come first, the largest module first: the
+        // longest module jobs are among theirs, and the sooner they begin the sooner the step ends.
+        let sizes = items.map { item -> Int in
+            var info = stat()
+            return lstat(item.target.modulePath, &info) == 0 ? Int(info.st_size) : 0
+        }
+        let order = items.indices.filter { driven[$0] }.sorted { left, right in
+            let (leftEmits, rightEmits) = (prepared[left]?.needsJob == true, prepared[right]?.needsJob == true)
+            if leftEmits != rightEmits { return leftEmits }
+            return sizes[left] != sizes[right] ? sizes[left] > sizes[right] : left < right
+        }
+        let firstRoundStart = Date()
+        runDrivers(for: order)
+        // Module jobs went on after the last driver run of this round; the rest of planning follows them.
+        let lastPlanned = max(firstRoundStart, plannedAt.all.compactMap { $0 }.max() ?? firstRoundStart)
+        let firstRoundEnd = Date()
         let known = KnownPaths(planned.all.compactMap { $0?.paths })
         var undriven: [Int] = []
         for index in items.indices where !driven[index] && !isCancelled() {
@@ -182,11 +212,11 @@ enum ModuleRelocator {
             }
         }
         runDrivers(for: undriven)
-        var collected: [(build: Int, plan: Plan)] = []
+        var collected: [(index: Int, build: Int, plan: Plan)] = []
         for (index, (item, result)) in zip(items, planned.all).enumerated() {
             if prepared[index] == nil { skip("no sources", item.target) }
             switch result {
-            case .plan(let plan)?: collected.append((item.build, plan))
+            case .plan(let plan)?: collected.append((index, item.build, plan))
             case .unchanged?: outcome.unchanged += 1
             case .skipped(let reason, let note)?:
                 skip(reason, item.target)
@@ -195,67 +225,67 @@ enum ModuleRelocator {
             }
         }
         let plans = collected
-        finish("planning")
+        let planning = lastPlanned.timeIntervalSince(partStart) + Date().timeIntervalSince(firstRoundEnd)
+        outcome.durations += [("planning", planning), ("emitting", Date().timeIntervalSince(partStart) - planning)]
+        partStart = Date()
         guard !isCancelled() else { return outcome }
 
-        // 2. The precompiled modules under their new names. Each stays one file, and its old name
-        // becomes a link to it: other precompiled modules and the debug information of every object
-        // file go on using the old name, and Clang refuses a module that it finds in two files.
+        // 2. The precompiled modules of the other targets under their new names, and the listing
+        // told of all of them. Each stays one file, and its old name becomes a link to it: other
+        // precompiled modules and the debug information of every object file go on using the old
+        // name, and Clang refuses a module that it finds in two files.
         let listing = listing ?? TreeListing(root: root)
-        var failedRenames: Set<String> = []
-        var moved: [String: String] = [:]
-        var linked: [String] = []
-        for rename in plans.flatMap(\.plan.renames) where !FileManager.default.fileExists(atPath: rename.new) {
-            if let moving = move(rename.old, to: rename.new, below: root) {
-                outcome.renamedModules += 1
-                // A link may lead there by `..`; the listing has every path as the tree has it.
-                let file = URL(fileURLWithPath: moving).standardized.path
-                // A file that an earlier rename here gave its name keeps the name it was listed with.
-                moved[moved.first(where: { $0.value == file })?.key ?? file] = rename.new
-                linked.append(file)
+        let done = emitted.all
+        for (index, _, plan) in plans where done[index] == nil {
+            let status: Emitted
+            if !renamer.rename(plan.renames) {
+                status = .failed("precompiled module missing", nil)
+            } else if let obstacle = plan.obstacle {
+                status = .failed(obstacle, nil)
             } else {
-                failedRenames.insert(rename.new)
+                status = .notNeeded
             }
+            emitted.set(index, status)
         }
-        let missing = failedRenames
-        listing.update(renamedFiles: moved, addedSymlinks: linked)
-
-        // 3. The modules, emitted while every module they import is still the one of the old build.
-        let emitted = Slots<Emitted>(count: plans.count)
-        ScanPool.concurrentPerform(iterations: plans.count, scheduling: scheduling) { index in
-            guard !isCancelled() else { return }
-            let (build, plan) = plans[index]
-            guard !plan.renames.contains(where: { missing.contains($0.new) }) else {
-                emitted.set(index, .failed("precompiled module missing", nil))
-                return
-            }
-            if let obstacle = plan.obstacle {
-                emitted.set(index, .failed(obstacle, nil))
-                return
-            }
-            guard plan.emits, let job = plan.job else {
-                emitted.set(index, .notNeeded)
-                return
-            }
-            var result = emit(job, of: plan.target)
-            if case .module = result,
-                let input = changedInput(
-                    of: job, oldSources: plan.oldSources, records: records[build], root: root, oldPath: oldPath)
-            {
-                result = .failed("inputs changed", plan.target.name + ": " + input + " is not as it was built")
-            }
-            emitted.set(index, result)
-        }
-        finish("emitting")
-        guard !isCancelled() else { return outcome }
+        outcome.renamedModules = renamer.count
+        listing.update(renamedFiles: renamer.moved, addedSymlinks: renamer.linked)
 
         // 4. Each module in place of the old one and of its copies, with the size llbuild remembers.
+        // Where they go is known before the first is put there. Then the rules that hold the records
+        // of those files are looked for at once, in one pass over each build's rules. A file that
+        // two modules would go to gets the first.
         let candidates = moduleFiles(in: listing)
-        for ((build, plan), result) in zip(plans, emitted.all) {
-            switch result {
+        let results = emitted.all
+        var destinations: [Int: Destination] = [:]
+        var claimed: Set<String> = []
+        for (index, _, plan) in plans {
+            guard case .module(let module)? = results[index] else { continue }
+            var destination = destination(of: module, for: plan, among: candidates)
+            if case .files(let places) = destination {
+                if places.contains(where: { claimed.contains($0.path) }) {
+                    destination = .nowhere(.refused("module not on record"))
+                } else {
+                    claimed.formUnion(places.map(\.path))
+                }
+            }
+            destinations[index] = destination
+        }
+        let holders = builds.indices.map { build in
+            let places = plans.filter { $0.build == build }.flatMap { plan -> [Place] in
+                guard case .files(let places)? = destinations[plan.index] else { return [] }
+                return places
+            }
+            return RecordHolders(of: places.map(\.oldRecord), in: builds[build].rules, scheduling: scheduling)
+        }
+        for (index, build, plan) in plans {
+            switch results[index] {
             case .module(let module)?:
-                let placement = place(
-                    module, of: plan, among: candidates, records: records[build], rules: &builds[build].rules)
+                let placement: Placement
+                switch destinations[index] ?? .nowhere(.refused("module missing")) {
+                case .files(let places):
+                    placement = place(module, at: places, holders: holders[build], rules: &builds[build].rules)
+                case .nowhere(let outcome): placement = outcome
+                }
                 switch placement {
                 case .placed(let changed):
                     builds[build].changedRules.formUnion(changed)
@@ -351,7 +381,11 @@ extension ModuleRelocator {
         ScanPool.concurrentPerform(iterations: targets.count, scheduling: scheduling) { index in
             let target = targets[index]
             // The checkouts of dependencies are part of the build folder, and nobody edits them there.
-            facts.set(index, (target.imports, target.sources.contains { !$0.hasPrefix(root + "/") }))
+            // What a build tool plugin generates is not theirs: a prebuild command runs before every
+            // build, and one that writes its file each time has the target compiled each time.
+            facts.set(
+                index,
+                (target.imports, target.sources.contains { !$0.hasPrefix(root + "/") || isPluginOutput($0) }))
         }
         let imports = facts.all.map { $0?.imports ?? [] }
         var isCompiled = facts.all.map { $0?.isEdited ?? true }
@@ -380,6 +414,12 @@ extension ModuleRelocator {
             let others = (importers[name] ?? 0) - (imports[index].contains(name) ? 1 : 0)
             return others > 0 ? .imported : .compiling
         }
+    }
+
+    /// Whether a source file is one that a build tool plugin wrote: below `plugins/outputs` of a
+    /// `swift build`, or Xcode's `BuildToolPluginIntermediates`.
+    static func isPluginOutput(_ path: String) -> Bool {
+        [PathMapping.swiftBuildPluginOutputs, PathMapping.pluginOutputParent].contains { path.contains("/" + $0 + "/") }
     }
 }
 
@@ -742,6 +782,22 @@ extension ModuleRelocator {
         case failed(String, String?)
     }
 
+    /// Gives the precompiled modules a plan names their new names, then emits the plan's module.
+    private static func emitModule(
+        _ plan: Plan, renamer: Renamer, records: FileRecords, root: String, oldPath: (String) -> String
+    ) -> Emitted {
+        guard renamer.rename(plan.renames) else { return .failed("precompiled module missing", nil) }
+        guard let job = plan.job else { return .notNeeded }
+        let result = emit(job, of: plan.target)
+        if case .module = result,
+            let input = changedInput(
+                of: job, oldSources: plan.oldSources, records: records, root: root, oldPath: oldPath)
+        {
+            return .failed("inputs changed", plan.target.name + ": " + input + " is not as it was built")
+        }
+        return result
+    }
+
     private static func emit(_ job: Job, of target: Target) -> Emitted {
         let errors = job.output + ".errors"
         let status = run(
@@ -804,13 +860,6 @@ extension ModuleRelocator {
 // MARK: - Files and their records
 
 extension ModuleRelocator {
-    /// What llbuild remembers of a file: size and modification time, as it stores them.
-    private static func record(size: Int, time: timespec) -> [UInt8] {
-        [UInt64(size), UInt64(time.tv_sec), UInt64(time.tv_nsec)].flatMap { value in
-            (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
-        }
-    }
-
     /// The stored values of llbuild's rules, asked about single files.
     private struct FileRecords {
         /// The size and time llbuild stored for a file it knows as a node, by path.
@@ -838,32 +887,6 @@ extension ModuleRelocator {
             guard stat(location, &info) == 0, let stored = nodes[path] else { return false }
             return stored == ModuleRelocator.record(size: Int(info.st_size), time: info.st_mtimespec)
         }
-
-        /// Whether some rule holds the record, and none holds it together with a checksum of the
-        /// file's contents, which could not be corrected.
-        func holds(_ record: [UInt8], in rules: [(id: Int64, key: [UInt8], value: [UInt8])]) -> Bool {
-            let checksumLength = 32
-            var found = false
-            for rule in rules where rule.value.count >= record.count {
-                let consistent: Bool = rule.value.withUnsafeBytes { bytes in
-                    guard let base = bytes.baseAddress else { return true }
-                    var position = 0
-                    while position <= bytes.count - record.count,
-                        let hit = memmem(base + position, bytes.count - position, record, record.count)
-                    {
-                        let end = base.distance(to: hit) + record.count
-                        found = true
-                        guard end + checksumLength <= bytes.count,
-                            bytes[end..<end + checksumLength].allSatisfy({ $0 == 0 })
-                        else { return false }
-                        position = end
-                    }
-                    return true
-                }
-                guard consistent else { return false }
-            }
-            return found
-        }
     }
 
     /// A file that receives the new module.
@@ -888,90 +911,50 @@ extension ModuleRelocator {
         case refused(String)
     }
 
-    /// Puts an emitted module where the old one is and where its copies are, and gives llbuild's
-    /// records of those files the new size.
-    private static func place(
-        _ module: [UInt8], of plan: Plan, among candidates: [Int: [String]], records: FileRecords,
-        rules: inout [(id: Int64, key: [UInt8], value: [UInt8])]
-    ) -> Placement {
+    /// Where an emitted module goes.
+    private enum Destination {
+        /// In place of these files.
+        case files([Place])
+        /// Nowhere, for this reason.
+        case nowhere(Placement)
+    }
+
+    /// The files that receive an emitted module: the old one and its copies.
+    private static func destination(
+        of module: [UInt8], for plan: Plan, among candidates: [Int: [String]]
+    ) -> Destination {
         guard let old = FileManager.default.contents(atPath: plan.target.modulePath).map({ [UInt8]($0) }) else {
-            return .refused("module missing")
+            return .nowhere(.refused("module missing"))
         }
-        if old == module { return .unchanged }
+        if old == module { return .nowhere(.unchanged) }
         // Whatever is byte for byte the old module is a copy of it, wherever the build put it.
         let copies = (candidates[old.count] ?? []).filter { path in
             path != plan.target.modulePath
                 && FileManager.default.contents(atPath: path).map { [UInt8]($0) == old } == true
         }
         let places = ([plan.target.modulePath] + copies).compactMap { Place(path: $0, newSize: module.count) }
+        guard places.count == copies.count + 1 else { return .nowhere(.refused("module not on record")) }
+        return .files(places)
+    }
+
+    /// Puts an emitted module in place of `places`, and gives llbuild's records of those files the
+    /// new size in the rules `holders` found them in.
+    private static func place(
+        _ module: [UInt8], at places: [Place], holders: RecordHolders,
+        rules: inout [(id: Int64, key: [UInt8], value: [UInt8])]
+    ) -> Placement {
         // llbuild runs a task again when an output is not as it left it. A module whose record
         // cannot be corrected is better left alone: it costs a rebuild only once it is edited.
-        guard places.count == copies.count + 1, places.allSatisfy({ records.holds($0.oldRecord, in: rules) }) else {
-            return .refused("module not on record")
-        }
+        guard places.allSatisfy({ holders.canCorrect($0.oldRecord) }) else { return .refused("module not on record") }
         guard places.allSatisfy({ overwrite($0.path, with: module) }) else { return .refused("module not writable") }
         var changed: Set<Int> = []
         for place in places where place.oldRecord != place.newRecord {
-            for index in rules.indices where rules[index].value.count >= place.oldRecord.count {
-                if rules[index].value.replaceOccurrences(of: place.oldRecord, with: place.newRecord) > 0 {
-                    changed.insert(index)
-                }
+            for index in holders.rules(holding: place.oldRecord)
+            where rules[index].value.replaceOccurrences(of: place.oldRecord, with: place.newRecord) > 0 {
+                changed.insert(index)
             }
         }
         return .placed(changed)
-    }
-
-    /// Every Swift module file of a listing, by size.
-    private static func moduleFiles(in listing: TreeListing) -> [Int: [String]] {
-        var result: [Int: [String]] = [:]
-        for file in listing.files where file.hasSuffix(".swiftmodule") {
-            var info = stat()
-            if lstat(file, &info) == 0 { result[Int(info.st_size), default: []].append(file) }
-        }
-        return result
-    }
-
-    /// Gives a file of the build folder a new name and leaves the old name as a link to it.
-    /// Returns where the file was, which is `old` unless that is a link already, or nil.
-    private static func move(_ old: String, to new: String, below root: String) -> String? {
-        // Modules outside the build folder belong to other builds as well.
-        guard old.hasPrefix(root + "/"), new.hasPrefix(root + "/") else { return nil }
-        // The old name may be a link that an earlier move left. The file is what gets the new name:
-        // a compiler that builds the module again replaces the file, and every name has to follow.
-        var file = old
-        for _ in 0..<16 {
-            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: file) else { break }
-            file = target.hasPrefix("/") ? target : (file as NSString).deletingLastPathComponent + "/" + target
-        }
-        guard file.hasPrefix(root + "/"), rename(file, new) == 0 else { return nil }
-        let directory = (new as NSString).deletingLastPathComponent
-        let isSibling = (file as NSString).deletingLastPathComponent == directory
-        if symlink(isSibling ? (new as NSString).lastPathComponent : new, file) != 0 {
-            // Without its old name the module would be missing wherever that name is still used.
-            rename(new, file)
-            return nil
-        }
-        return file
-    }
-
-    /// Replaces a file's contents and keeps its inode, permissions and times.
-    private static func overwrite(_ path: String, with bytes: [UInt8]) -> Bool {
-        var info = stat()
-        let descriptor = open(path, O_WRONLY)
-        guard descriptor >= 0 else { return false }
-        defer { close(descriptor) }
-        guard fstat(descriptor, &info) == 0 else { return false }
-        var written = 0
-        while written < bytes.count {
-            let count = bytes.withUnsafeBytes { buffer -> Int in
-                guard let base = buffer.baseAddress else { return -1 }
-                return pwrite(descriptor, base + written, buffer.count - written, off_t(written))
-            }
-            guard count > 0 else { return false }
-            written += count
-        }
-        var times = [info.st_atimespec, info.st_mtimespec]
-        return ftruncate(descriptor, off_t(bytes.count)) == 0 && futimens(descriptor, &times) == 0
     }
 
     /// A file as it was, to put it back after a tool rewrote it.

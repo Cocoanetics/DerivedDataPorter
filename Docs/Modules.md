@@ -59,7 +59,11 @@ What the step leaves out, because it cannot matter:
 - **Targets of dependencies.** A target that is built only from files inside the build folder
   (the checkouts of package dependencies) and imports no module from outside it is never
   compiled again, so its module is never emitted again. The summary counts them as "not needed:
-  … of dependencies".
+  … of dependencies". A source that a build tool plugin generated does not count as such a file:
+  a prebuild command runs before every build, and SwiftButler's writes its version file each
+  time. That target is compiled in every build and emits its module again, and with the old
+  names in the module on disk every target that imports it would be compiled as well, ForgeCore
+  and its tests in MissionControl.
 - **Modules nothing imports** (test targets, executables). They are planned, because their
   precompiled modules need the new names, but not emitted: "… that no target imports".
 
@@ -89,7 +93,15 @@ nothing is reported with its exit status.
 ### Cost
 
 One driver run per target whose module is emitted again, about 1.4 s each and limited by the
-number of cores, and one module job per imported module, as long as its longest one.
+number of cores, and one module job per imported module. A target's module job runs as soon as
+the target is planned, on the thread that planned it, while the driver plans the others: the
+module jobs take longer than the driver runs, and their longest sets the end of the step. The
+targets whose module is emitted are planned first, the largest module first. In MissionControl
+the longest module job, 14 s on a busy machine, is one that expands macros with a plugin built
+for debugging; it began after 11 s of driver runs and now begins after one. The step went from
+28 s to 21 s there, and from 30 to 35 s to 22 s in other runs on that machine. Placing the
+modules looks for the rules that record their files in one pass over each build database, no
+longer in one for each file: 0.6 s instead of 1.9 s.
 
 The other targets need only their new map. A module's new name follows from its old one, and
 most targets share their modules with others, so the driver also plans as few of them as name
