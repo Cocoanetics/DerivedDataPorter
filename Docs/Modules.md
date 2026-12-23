@@ -97,11 +97,13 @@ number of cores, and one module job per imported module. A target's module job r
 the target is planned, on the thread that planned it, while the driver plans the others: the
 module jobs take longer than the driver runs, and their longest sets the end of the step. The
 targets whose module is emitted are planned first, the largest module first. In MissionControl
-the longest module job, 14 s on a busy machine, is one that expands macros with a plugin built
-for debugging; it began after 11 s of driver runs and now begins after one. The step went from
-28 s to 21 s there, and from 30 to 35 s to 22 s in other runs on that machine. Placing the
-modules looks for the rules that record their files in one pass over each build database, no
-longer in one for each file: 0.6 s instead of 1.9 s.
+the longest module job, 14 s on a busy machine, expands macros with a plugin built for
+debugging; it began after 11 s of driver runs and now begins after one. On copies of a
+MissionControl seed on a machine with 12 cores the step took 21 to 22 s instead of 28 to 35 s
+at a load average of 10 to 16. At 20 to 30, when every core is busy anyway, overlapping gains
+less: 20 to 27 s instead of 22 to 30 s in alternating runs. Placing the modules looks for the
+rules that record their files in one pass over each build database, no longer in two for each
+file: 0.5 s instead of 1.3 to 1.9 s.
 
 The other targets need only their new map. A module's new name follows from its old one, and
 most targets share their modules with others, so the driver also plans as few of them as name
