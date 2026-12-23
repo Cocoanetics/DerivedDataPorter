@@ -20,6 +20,14 @@
 #    each copy has a repository of its own at --head, the commit the seed was built at if its
 #    worktree moved on since.
 #
+# A seed of MissionControl is built with BUILD_ARGUMENTS="--build-tests --build-system swiftbuild
+# --jobs 2", in the environment of BuildGate.buildToolEnvironment(): with DL=<builds root>/
+# .deployment-libraries/macos-26.0, PATH begins with /opt/homebrew/bin:/usr/local/bin,
+# LIBRARY_PATH with $DL/lib:/opt/homebrew/lib, CPATH with $DL/include:/opt/homebrew/include and
+# PKG_CONFIG_PATH with $DL/lib/pkgconfig:/opt/homebrew/lib/pkgconfig, MC_DEPLOYMENT_LIBRARIES=$DL
+# and SWT_SF_SYMBOLS_ENABLED=0. Without them pkg-config gives the build other include folders,
+# and every target that links zstd or xz is compiled again. The module step reads them too.
+#
 # Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
 # patched and indexed files, and the compiled files of the following build.
