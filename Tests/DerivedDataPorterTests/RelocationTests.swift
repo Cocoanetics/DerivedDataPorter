@@ -405,6 +405,44 @@ struct RelocationTests {
         }
     }
 
+    @Test("A checkout with a space in its path is replaced as file lists write it, and a list left as it was is found")
+    func replacesShellSpelling() throws {
+        try withScratchFolder { root in
+            // Under other folders of one length, with a name that is not distinctive.
+            let old = root + "/old checkouts/App", new = root + "/new checkouts/App"
+            for checkout in [old, new] { try write("let x = 1\n", to: checkout + "/Sources/main.swift") }
+            func spelled(_ path: String) -> String { path.replacingOccurrences(of: " ", with: "\\ ") }
+            let list = "/out/App.build/Objects-normal/arm64/App.SwiftFileList"
+            let dependencies = "/out/App.build/Objects-normal/arm64/main.d"
+            try write(spelled(old) + "/Sources/main.swift\n", to: old + "/.build" + list)
+            try write("main.o : " + spelled(old) + "/Sources/main.swift\n", to: old + "/.build" + dependencies)
+            try write("unchanged\n", to: old + "/.build/out/other.txt")
+
+            let report = try Relocation(
+                oldWorktree: old, newWorktree: new, oldBuildFolder: old + "/.build", newBuildFolder: new + "/.build",
+                alignsSourceTimes: false, refreshesModules: false
+            ).run()
+            #expect(report.isComplete)
+            #expect(try contents(of: new + "/.build" + list) == bytes(spelled(new) + "/Sources/main.swift\n"))
+            #expect(
+                try contents(of: new + "/.build" + dependencies)
+                    == bytes("main.o : " + spelled(new) + "/Sources/main.swift\n"))
+
+            // The check finds that spelling as well, and so does a search without a relocation.
+            try FileManager.default.removeItem(atPath: new + "/.build")
+            try FileManager.default.copyItem(atPath: old + "/.build", toPath: new + "/.build")
+            let locked = new + "/.build" + list
+            #expect(chflags(locked, UInt32(UF_IMMUTABLE)) == 0)
+            defer { chflags(locked, 0) }
+            let again = try Relocation(
+                oldWorktree: old, newWorktree: new, oldBuildFolder: old + "/.build", newBuildFolder: new + "/.build",
+                clones: false, alignsSourceTimes: false, refreshesModules: false
+            ).run()
+            #expect(again.leftovers == [locked])
+            #expect(BuildFolder.files(in: new + "/.build", mentioning: [old]) == [locked])
+        }
+    }
+
     @Test("A file that cannot be written is named among what is left")
     func reportsLeftovers() throws {
         try withScratchFolder { root in

@@ -1,6 +1,7 @@
 #!/bin/zsh
 # usage: benchmark-relocation.sh --worktree <A> --scratch <A's scratch> --work <empty folder>
-#                                [--porter <ddporter>]... [--runs <n>] [--build] [--keep]
+#                                [--porter <ddporter>]... [--runs <n>] [--head <commit>]
+#                                [--build] [--keep]
 #
 # Benchmarks `ddporter relocate` on a copy of a real seed. The seed (a worktree and its SwiftPM
 # scratch folder) is only read: it must be idle while the script runs. Everything else happens
@@ -15,7 +16,17 @@
 # 3. With --build, `swift build --build-tests` runs in each destination afterwards (BUILD_ARGUMENTS
 #    replaces those options; build the seed the same way first, and in the same environment) and
 #    the sources it compiles are counted: a relocation that keeps the build incremental compiles
-#    few or none.
+#    few or none. A build can also read the repository, as MissionControl's build number does:
+#    each copy has a repository of its own at --head, the commit the seed was built at if its
+#    worktree moved on since.
+#
+# A seed of MissionControl is built with BUILD_ARGUMENTS="--build-tests --build-system swiftbuild
+# --jobs 2", in the environment of BuildGate.buildToolEnvironment(): with DL=<builds root>/
+# .deployment-libraries/macos-26.0, PATH begins with /opt/homebrew/bin:/usr/local/bin,
+# LIBRARY_PATH with $DL/lib:/opt/homebrew/lib, CPATH with $DL/include:/opt/homebrew/include and
+# PKG_CONFIG_PATH with $DL/lib/pkgconfig:/opt/homebrew/lib/pkgconfig, MC_DEPLOYMENT_LIBRARIES=$DL
+# and SWT_SF_SYMBOLS_ENABLED=0. Without them pkg-config gives the build other include folders,
+# and every target that links zstd or xz is compiled again. The module step reads them too.
 #
 # Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
@@ -34,6 +45,7 @@ while (( $# )); do
         --work) work=${2:A}; shift 2 ;;
         --porter) porters+=(${2:A}); shift 2 ;;
         --runs) runs=$2; shift 2 ;;
+        --head) head=$2; shift 2 ;;
         --build) build=1; shift ;;
         --keep) keep=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -48,12 +60,14 @@ mkdir -p "$work"
 
 # A path below $work as long and as deep as $1, ending in the same name, the folders between
 # filled with the letter $2. Paths are replaced inside binary files, so lengths must match, and
-# JSON writes each "/" as "\/", so depths must match as well.
+# JSON writes each "/" as "\/", so depths must match as well. File lists write each space as
+# "\ ", so the folders between get as many spaces as the original has before its name.
 equal_path() {
     local original=$1 letter=$2 name=${1:t}
     local depth=${#${(s:/:)original}} base_depth=${#${(s:/:)work}}
     local between=$(( depth - base_depth - 1 ))
     local room=$(( ${#original} - ${#work} - ${#name} - between - 1 ))
+    local spaces=$(( ${#${original:h}} - ${#${${original:h}// /}} - ${#work} + ${#${work// /}} ))
     if (( between < 1 || room < between )); then
         echo "cannot place $original below $work at equal length and depth; use a shorter --work" >&2
         exit 2
@@ -61,13 +75,26 @@ equal_path() {
     local result=$work i
     for (( i = 1; i <= between; i++ )); do
         local size=$(( room / between + (i <= room % between ? 1 : 0) ))
-        result+=/$(printf "%$(( size - 1 ))s" "" | tr " " x)$letter
+        local folder=$(printf "%$(( size - 1 ))s" "" | tr " " x)$letter
+        # Between two letters, so that no folder begins or ends with a space.
+        local blank=$(( size - 2 < spaces ? size - 2 : spaces ))
+        if (( blank > 0 )); then
+            folder[2,blank+1]=$(printf "%${blank}s" "")
+            spaces=$(( spaces - blank ))
+        fi
+        result+=/$folder
     done
+    if (( spaces != 0 )); then
+        echo "cannot place $original below $work with as many spaces; use another --work" >&2
+        exit 2
+    fi
     echo "$result/$name"
 }
 
 # A worktree's .git file, and a submodule's, names metadata outside the checkout: a relocation
-# refreshes git's index there. Copies drop them so that nothing of the seed's repository is written.
+# refreshes git's index there. Copies drop them so that nothing of the seed's repository is
+# written. The copy of the seed gets a repository of its own instead, which shares the seed's
+# objects and stands at --head with that commit's files in its index; copies of it take it along.
 copy_checkout() {
     if (( inside )); then
         rsync -a --exclude "/${scratch#$worktree/}" "$1/" "$2/"
@@ -75,6 +102,13 @@ copy_checkout() {
         cp -cR "$1" "$2"
     fi
     find "$2" -name .git -type f -delete
+    if [[ -e $2/.git ]] || ! git -C "$1" rev-parse -q --verify HEAD > /dev/null 2>&1; then return; fi
+    local commit=$(git -C "$1" rev-parse "${head:-HEAD}^{commit}")
+    git clone -q --shared --no-checkout "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)" \
+        "$2/.git-copy"
+    mv "$2/.git-copy/.git" "$2/.git" && rmdir "$2/.git-copy"
+    git -C "$2" update-ref --no-deref HEAD "$commit"
+    git -C "$2" read-tree HEAD
 }
 
 inside=0
@@ -131,7 +165,7 @@ for (( number = 1; number <= ${#porters}; number++ )); do
                 (cd "${dest[1]}" && swift build ${=BUILD_ARGUMENTS---build-tests} --scratch-path "${dest[2]}" \
                     > "$log.build" 2>&1) || true
                 compiled=$(find "${dest[2]}" -path '*/Objects-normal/*' -name '*.dia' -newer "$log.built" \
-                    | while read -r dia; do [[ -e ${dia%.dia}.o ]] && echo; done | wc -l | tr -d ' ')
+                    | while read -r dia; do if [[ -e ${dia%.dia}.o ]]; then echo; fi; done | wc -l | tr -d ' ')
             fi
             wall=$(awk '/ real /{print $1}' "$log.time")
             rss=$(awk '/maximum resident set size/{printf "%.2f", $1 / 1073741824}' "$log.time")

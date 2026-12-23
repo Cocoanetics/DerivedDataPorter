@@ -59,6 +59,38 @@ struct PathMappingTests {
         #expect(mapping.bytePatterns.count == mapping.patterns.count)
     }
 
+    @Test("A path with a space is also replaced as file lists write it, a neighbour's path is not")
+    func shellSpelling() throws {
+        let mapping = try PathMapping(pairs: [
+            .init(old: "/work/a b/App", new: "/work/c d/App", siblings: beside),
+            .init(old: "/work/AppA", new: "/work/AppB"),
+        ])
+        #expect(mapping.escapedPatterns.map { text($0.old) } == ["/work/a\\ b/App"])
+        #expect(mapping.escapedPatterns.map { text($0.new) } == ["/work/c\\ d/App"])
+        #expect(mapping.patterns.contains { $0.old == mapping.escapedPatterns[0].old })
+        var list = bytes("/work/a\\ b/App/Sources/main.swift\n/work/a\\ b/AppShared/Sources/x.swift\n")
+        #expect(mapping.escapedPatterns[0].apply(to: &list) == 1)
+        #expect(text(list) == "/work/c\\ d/App/Sources/main.swift\n/work/a\\ b/AppShared/Sources/x.swift\n")
+    }
+
+    @Test("A distinctive name that turns the spelling with backslashes into the new one needs no search of its own")
+    func noShellSpellingForADistinctiveName() throws {
+        let mapping = try PathMapping(
+            pairs: [.init(old: "/work/a b/App-agent-01", new: "/work/a b/App-agent-02")]
+                + PathMapping.distinctiveNamePairs(oldFolder: "App-agent-01", newFolder: "App-agent-02"))
+        #expect(mapping.escapedPatterns.isEmpty)
+    }
+
+    @Test("Paths with different numbers of spaces are refused, as file lists spell them in other lengths")
+    func refusesAnotherNumberOfSpaces() {
+        #expect(throws: PorterError.self) {
+            _ = try PathMapping(pairs: [.init(old: "/work/a b/App", new: "/work/abc/App")])
+        }
+        #expect(throws: PorterError.self) {
+            _ = try PathMapping(pairs: [.init(old: "/work/abc/App", new: "/work/a b/App")])
+        }
+    }
+
     @Test("A relative spelling that another pattern already replaces gets no search of its own")
     func noRelativePatternForADistinctiveName() throws {
         let mapping = try PathMapping(
@@ -339,6 +371,18 @@ struct PathMappingTests {
         #expect(patterns[0].apply(to: &plain) == 2)
         var escaped = bytes(#"{"a":"\/work\/AppA\/x","b":"\/work\/AppAShared\/y"}"#)
         #expect(patterns[1].apply(to: &escaped) == 1)
+    }
+
+    @Test("A search for a path with a space finds it as file lists write it when asked, not a neighbour's")
+    func findingShellSpelling() {
+        let folder = PathMapping.Pair(old: "/work/a b", new: "/work/a b", siblings: .init(ofOld: [bytes(" 2")]))
+        #expect(PathMapping.patterns(finding: [folder]).count == 2)
+        let patterns = PathMapping.patterns(finding: [folder], escaped: true)
+        #expect(patterns.map { text($0.old) } == ["/work/a b", "\\/work\\/a b", "/work/a\\ b"])
+        var list = bytes("/work/a\\ b/main.swift /work/a\\ b\\ 2/main.swift\n")
+        #expect(patterns[2].apply(to: &list) == 1)
+        // Without a space there is no third spelling.
+        #expect(PathMapping.patterns(finding: [.init(old: "/work/AppA", new: "/work/AppA")], escaped: true).count == 2)
     }
 
     @Test("A path is resolved to the one the file system knows it by")

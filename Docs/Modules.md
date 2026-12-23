@@ -59,7 +59,11 @@ What the step leaves out, because it cannot matter:
 - **Targets of dependencies.** A target that is built only from files inside the build folder
   (the checkouts of package dependencies) and imports no module from outside it is never
   compiled again, so its module is never emitted again. The summary counts them as "not needed:
-  … of dependencies".
+  … of dependencies". A source that a build tool plugin generated does not count as such a file:
+  a prebuild command runs before every build, and SwiftButler's writes its version file each
+  time. That target is compiled in every build and emits its module again, and with the old
+  names in the module on disk every target that imports it would be compiled as well, ForgeCore
+  and its tests in MissionControl.
 - **Modules nothing imports** (test targets, executables). They are planned, because their
   precompiled modules need the new names, but not emitted: "… that no target imports".
 
@@ -75,6 +79,7 @@ costs what it cost before the step existed; everything else is unaffected.
 | sources missing | A source file of the target is not where the driver would read it, typically in a seed whose checkout moved on since its last build. The driver could not plan the target, so it is not run; the target still gets its map derived from the other runs if they named all its paths. The file follows as a note. |
 | no module map, precompiled module missing | The old build's records of the target are incomplete. |
 | module not on record, module not writable, module missing | The module file cannot be replaced, or llbuild's record of it could not be corrected. |
+| module shared | The target's old module was byte for byte another target's, as a program's can be the one of the variant its tests import, and each file is a copy of the other. The other target's new module went into both, and this one's differs from it. Where the two new modules are the same, the target counts as unchanged. |
 
 The step runs the compiler recorded in the build folder, so the toolchain that built the folder
 has to be installed. `--skip-modules` turns it off: no compiler runs, and the first edit of each
@@ -89,7 +94,17 @@ nothing is reported with its exit status.
 ### Cost
 
 One driver run per target whose module is emitted again, about 1.4 s each and limited by the
-number of cores, and one module job per imported module, as long as its longest one.
+number of cores, and one module job per imported module. A target's module job runs as soon as
+the target is planned, on the thread that planned it, while the driver plans the others: the
+module jobs take longer than the driver runs, and their longest sets the end of the step. The
+targets whose module is emitted are planned first, the largest module first. In MissionControl
+the longest module job, 14 s on a busy machine, expands macros with a plugin built for
+debugging; it began after 11 s of driver runs and now begins after one. On copies of a
+MissionControl seed on a machine with 12 cores the step took 21 to 22 s instead of 28 to 35 s
+at a load average of 10 to 16. At 20 to 30, when every core is busy anyway, overlapping gains
+less: 20 to 27 s instead of 22 to 30 s in alternating runs. Placing the modules looks for the
+rules that record their files in one pass over each build database, no longer in two for each
+file: 0.5 s instead of 1.3 to 1.9 s.
 
 The other targets need only their new map. A module's new name follows from its old one, and
 most targets share their modules with others, so the driver also plans as few of them as name

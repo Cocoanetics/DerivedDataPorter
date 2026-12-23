@@ -208,10 +208,11 @@ public struct Relocation: Sendable {
             root: newDerivedData, mapping: mapping, listing: listing, scheduling: priority)
         finish("caches")
         try monitor.checkCancellation()
-        // The check looks for the paths themselves, absolute, relative to a folder above them and
-        // packed, which is what it promises, not for the shorter patterns derived from them.
+        // The check looks for the paths themselves, absolute, relative to a folder above them, as
+        // file lists write them and packed, which is what it promises, not for the shorter
+        // patterns derived from them.
         let moved = Array(mapping.pairs.prefix(movedPaths))
-        let searched = PathMapping.patterns(finding: moved) + mapping.relativePatterns
+        let searched = PathMapping.patterns(finding: moved) + mapping.relativePatterns + mapping.escapedPatterns
         let packed = PackedStrings.patterns(finding: moved)
         let packedHitsHold = index?.supports(packed: packed) == true
         // Where the index recorded every place a searched path can stand, or the scan that patched

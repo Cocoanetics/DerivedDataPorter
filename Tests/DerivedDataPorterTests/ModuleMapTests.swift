@@ -108,4 +108,53 @@ struct ModuleMapTests {
         #expect(driven.filter { $0 }.count == 50)
         #expect(driven.prefix(50).allSatisfy { $0 })
     }
+
+    @Test("A source that a build tool plugin wrote is told apart from the checkout of a dependency")
+    func pluginOutputs() {
+        let plugin = "SwiftButler/destination/VersionGeneratorPlugin/GeneratedVersion.swift"
+        #expect(ModuleRelocator.isPluginOutput("/scratch/plugins/outputs/swiftbutler/" + plugin))
+        #expect(
+            ModuleRelocator.isPluginOutput(
+                "/dd/Build/Intermediates.noindex/BuildToolPluginIntermediates/swiftbutler.output/" + plugin))
+        #expect(!ModuleRelocator.isPluginOutput("/scratch/checkouts/SwiftButler/Sources/SwiftButler/Debug.swift"))
+        #expect(!ModuleRelocator.isPluginOutput("/work/App/Sources/plugins/main.swift"))
+    }
+
+    @Test("Of two targets with one old module the first gets its files, the second is in place if its own is the same")
+    func claims() {
+        // A program and the variant its tests import, each module file a copy of the other.
+        let program = "/b/Program.build/Program.swiftmodule", tests = "/b/Program-testable.build/Program.swiftmodule"
+        let module = bytes("module"), other = bytes("other module")
+        var claims = ModuleRelocator.Claims()
+        #expect(claims.claim([program, tests], for: module) == nil)
+        #expect(claims.claim([tests, program], for: module) == true)
+        #expect(claims.claim([tests, program], for: other) == false)
+        // The files of another module are its own.
+        #expect(claims.claim(["/b/Kit.build/Kit.swiftmodule"], for: other) == nil)
+        #expect(claims.claim(["/b/Kit.build/Kit.swiftmodule"], for: module) == false)
+    }
+
+    @Test("The rules that hold the records of files are found in one pass, with those that hold a checksum after one")
+    func recordHolders() {
+        let record = [UInt8](repeating: 1, count: 24), other = [UInt8](repeating: 2, count: 24)
+        let unknown = [UInt8](repeating: 3, count: 24)
+        let none = [UInt8](repeating: 0, count: 32), checksum = [UInt8](repeating: 9, count: 32)
+        let rules: [(id: Int64, key: [UInt8], value: [UInt8])] = [
+            (1, bytes("Na"), [2] + record + none),
+            // A task's value names several files, one of them twice.
+            (2, bytes("Cb"), [5] + other + checksum + record + none + record + none),
+            (3, bytes("Nc"), [2] + other + checksum),
+            // No room after the record for a checksum: it cannot be told that there is none.
+            (4, bytes("Nd"), [2] + other),
+            (5, bytes("Ne"), [2] + none),
+        ]
+        let holders = ModuleRelocator.RecordHolders(of: [record, other, unknown, record], in: rules, scheduling: nil)
+        #expect(holders.rules(holding: record) == [0, 1])
+        #expect(holders.canCorrect(record))
+        #expect(holders.rules(holding: other) == [1, 2, 3])
+        #expect(!holders.canCorrect(other))
+        #expect(holders.rules(holding: unknown).isEmpty)
+        #expect(!holders.canCorrect(unknown))
+        #expect(ModuleRelocator.RecordHolders(of: [], in: rules, scheduling: nil).rules(holding: record).isEmpty)
+    }
 }
