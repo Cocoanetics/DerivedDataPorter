@@ -81,4 +81,31 @@ struct ModuleMapTests {
         let driven = ModuleRelocator.drivenTargets(needingJob: [false, false], paths: [[], ["a"]])
         #expect(driven == [false, true])
     }
+
+    @Test("A source is looked for where the driver reads it, which may be the old checkout")
+    func findsMissingSources() throws {
+        let folder = FileManager.default.temporaryDirectory.path + "/ddporter-sources-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let present = folder + "/Present.swift", asBuilt = folder + "/AsBuilt.swift"
+        for file in [present, asBuilt] { try Data().write(to: URL(fileURLWithPath: file)) }
+        let gone = folder + "/Gone.swift", changed = folder + "/Changed.swift"
+
+        #expect(ModuleRelocator.missingSource(of: [present], readingFrom: [:]) == nil)
+        #expect(ModuleRelocator.missingSource(of: [present, gone, changed], readingFrom: [:]) == gone)
+        // A file read from the old checkout instead counts as there if it is there.
+        #expect(ModuleRelocator.missingSource(of: [changed], readingFrom: [changed: asBuilt]) == nil)
+        #expect(ModuleRelocator.missingSource(of: [present], readingFrom: [present: gone]) == present)
+    }
+
+    @Test("Of many targets that share most of their paths, the first to name a path no other names is driven")
+    func coversSharedPaths() {
+        // Each map names the SDK modules and a few of its own: the first target names them all.
+        let shared = Set((0..<300).map { "/sdk/Module\($0).pcm" })
+        let paths: [Set<String>?] =
+            [shared.union(["/own/0.pcm"])] + (1..<200).map { shared.union(["/own/\($0 % 50).pcm"]) }
+        let driven = ModuleRelocator.drivenTargets(needingJob: Array(repeating: false, count: 200), paths: paths)
+        #expect(driven.filter { $0 }.count == 50)
+        #expect(driven.prefix(50).allSatisfy { $0 })
+    }
 }

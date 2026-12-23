@@ -9,7 +9,12 @@ extension ModuleRelocator {
         for case let entry as [String: Any] in (try? JSONSerialization.jsonObject(with: map)) as? [Any] ?? [] {
             guard let name = entry["moduleName"] as? String else { continue }
             for (key, value) in entry where key.hasSuffix("Path") {
-                if let path = value as? String { result[name + " " + key] = path }
+                // Foundation's strings hash a character at a time; the paths go into sets and
+                // dictionaries of hundreds of targets.
+                if var path = value as? String {
+                    path.makeContiguousUTF8()
+                    result[name + " " + key] = path
+                }
             }
         }
         return result
@@ -71,10 +76,22 @@ extension ModuleRelocator {
     /// and then, one at a time, the target whose old map names the most paths that no chosen one
     /// names, until every path is named by one.
     static func drivenTargets(needingJob: [Bool], paths: [Set<String>?]) -> [Bool] {
+        // The sets are subtracted from each other many times; numbers compare faster than paths.
+        var numbers: [String: Int] = [:]
+        let paths = paths.map { names in
+            names.map { names in
+                Set(
+                    names.map { name in
+                        if let number = numbers[name] { return number }
+                        numbers[name] = numbers.count
+                        return numbers.count - 1
+                    })
+            }
+        }
         var driven = zip(needingJob, paths).map { needsJob, paths in needsJob || paths == nil }
-        var named: Set<String> = []
+        var named: Set<Int> = []
         for index in driven.indices where driven[index] { named.formUnion(paths[index] ?? []) }
-        var open: [(index: Int, paths: Set<String>)] = driven.indices.compactMap { index in
+        var open: [(index: Int, paths: Set<Int>)] = driven.indices.compactMap { index in
             guard !driven[index], let rest = paths[index]?.subtracting(named), !rest.isEmpty else { return nil }
             return (index, rest)
         }

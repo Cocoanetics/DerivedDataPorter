@@ -140,11 +140,12 @@ enum ModuleRelocator {
             else { return nil }
             return (path, data)
         }
-        // A target without sources is never planned, so it names no path for the others.
+        // A target without sources, or with one missing, is never planned, so it names no path for
+        // the others. A seed whose checkout moved on since its last build has such targets.
         let driven = drivenTargets(
             needingJob: prepared.map { $0?.needsJob ?? false },
             paths: zip(prepared, oldMaps).map { sources, oldMap in
-                sources == nil ? [] : oldMap.map { Set(modulePaths(in: $0.data).values) }
+                sources == nil || sources?.missing != nil ? [] : oldMap.map { Set(modulePaths(in: $0.data).values) }
             })
         let planned = Slots<Planned>(count: items.count)
         func runDrivers(for indices: [Int]) {
@@ -172,6 +173,10 @@ enum ModuleRelocator {
             {
                 planned.set(index, derived)
                 outcome.derivedMaps += 1
+            } else if let missing = sources.missing {
+                // As a driver run would have ended: sources that changed may not compile at all.
+                let note = items[index].target.name + ": " + missing + " is missing"
+                planned.set(index, sources.obstacle.map { .skipped($0, nil) } ?? .skipped("sources missing", note))
             } else {
                 undriven.append(index)
             }
@@ -532,6 +537,9 @@ extension ModuleRelocator {
         let obstacle: String?
         /// Whether the module is emitted again, which takes the job that the driver plans.
         let needsJob: Bool
+        /// A source file that is not where the driver would read it, if one is not. The driver
+        /// cannot plan the target then: it fails without naming a module path.
+        let missing: String?
 
         /// Nil for a target without sources.
         init?(of target: Target, emits: Bool, records: FileRecords, oldPath: (String) -> String) {
@@ -555,8 +563,15 @@ extension ModuleRelocator {
             }
             self.asBuilt = asBuilt
             self.obstacle = obstacle
-            needsJob = emits && obstacle == nil
+            missing = ModuleRelocator.missingSource(of: sources, readingFrom: asBuilt)
+            needsJob = emits && obstacle == nil && missing == nil
         }
+    }
+
+    /// The first of `sources` that is not there, each looked for where the driver reads it:
+    /// in `substitutes` if that has it, or where it is named.
+    static func missingSource(of sources: [String], readingFrom substitutes: [String: String]) -> String? {
+        sources.first { access(substitutes[$0] ?? $0, F_OK) != 0 }
     }
 
     /// The job that emits a target's module, with every output sent to a scratch directory.

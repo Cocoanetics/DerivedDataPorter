@@ -72,6 +72,7 @@ costs what it cost before the step existed; everything else is unaffected.
 | inputs changed | A header or module the job read is not as the old build saw it. |
 | no separate module job | The target is compiled in one compiler run (whole-module optimization), which emits the module along the way. |
 | driver failed, module job failed | The compiler's first error line follows as a note. |
+| sources missing | A source file of the target is not where the driver would read it, typically in a seed whose checkout moved on since its last build. The driver could not plan the target, so it is not run; the target still gets its map derived from the other runs if they named all its paths. The file follows as a note. |
 | no module map, precompiled module missing | The old build's records of the target are incomplete. |
 | module not on record, module not writable, module missing | The module file cannot be replaced, or llbuild's record of it could not be corrected. |
 
@@ -95,7 +96,10 @@ most targets share their modules with others, so the driver also plans as few of
 every module path the rest use, the one that names the most paths not yet named first. Each
 remaining target's map is its old map with every path replaced by the one those runs found; a
 target whose map names a path no run found, or one two runs placed differently, is planned by
-the driver. On a MissionControl seed with no module to emit, 11 driver runs gave the maps of
+the driver. A target with a missing source file is neither chosen to name paths nor run: its
+run would fail, and the targets it was to name paths for would need a second round of runs.
+On a copy of a MissionControl seed whose checkout had lost files of 42 test targets, that
+second round and the choice of targets took planning from 0.7 s to 3.3 s. On a MissionControl seed with no module to emit, 11 driver runs gave the maps of
 101 targets, each byte for byte the map the driver writes, and planning took 5.4 s instead of
 14 to 15 s.
 
