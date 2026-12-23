@@ -87,6 +87,14 @@ from swift-driver's option table, embedded as `SwiftDriverOptions.swift`. Xcode'
 options that the open-source table lacks (`-emit-localized-strings`,
 `-emit-localized-strings-path`); those are added by hand.
 
+A build folder keeps a plan for every kind of build that ran in it, and plans can give one
+target different options: a `swift build` from MissionControl and one from a shell differ in the
+`-Xcc -I` folders that pkg-config adds for the environment. Only the plan of the build that wrote
+a record gives its hash, so `ddporter` offers each record the hashes of every plan that names it.
+When the first plan listed claimed the record instead, a MissionControl scratch kept the old hash
+in 26 of 331 records, and the next build compiled 432 sources of four modules where the original
+compiles one.
+
 The same reduction applies to compile tasks that run as a spawned process rather than inside
 the build service, which is how C++ and assembler files are compiled: the `signature` in the
 manifest is computed over the arguments without those that cannot change the output.
