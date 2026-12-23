@@ -18,7 +18,8 @@ enum ModuleRelocator {
         var targets = 0
         /// Targets whose module was emitted again and put in place.
         var refreshed = 0
-        /// Targets whose module the move does not change.
+        /// Targets whose module the move does not change, or that another target with byte for byte
+        /// the same module put in place.
         var unchanged = 0
         /// Precompiled modules that got their new name.
         var renamedModules = 0
@@ -252,21 +253,17 @@ enum ModuleRelocator {
 
         // 4. Each module in place of the old one and of its copies, with the size llbuild remembers.
         // Where they go is known before the first is put there. Then the rules that hold the records
-        // of those files are looked for at once, in one pass over each build's rules. A file that
-        // two modules would go to gets the first.
+        // of those files are looked for at once, in one pass over each build's rules.
         let candidates = moduleFiles(in: listing)
         let results = emitted.all
         var destinations: [Int: Destination] = [:]
-        var claimed: Set<String> = []
+        var claims = Claims()
         for (index, _, plan) in plans {
             guard case .module(let module)? = results[index] else { continue }
             var destination = destination(of: module, for: plan, among: candidates)
-            if case .files(let places) = destination {
-                if places.contains(where: { claimed.contains($0.path) }) {
-                    destination = .nowhere(.refused("module not on record"))
-                } else {
-                    claimed.formUnion(places.map(\.path))
-                }
+            // A module whose files another one goes to is in place with it if it is the same.
+            if case .files(let places) = destination, let isSame = claims.claim(places.map(\.path), for: module) {
+                destination = .nowhere(isSame ? .unchanged : .refused("module shared"))
             }
             destinations[index] = destination
         }

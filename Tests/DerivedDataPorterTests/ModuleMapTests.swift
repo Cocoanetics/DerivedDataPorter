@@ -120,6 +120,20 @@ struct ModuleMapTests {
         #expect(!ModuleRelocator.isPluginOutput("/work/App/Sources/plugins/main.swift"))
     }
 
+    @Test("Of two targets with one old module the first gets its files, the second is in place if its own is the same")
+    func claims() {
+        // A program and the variant its tests import, each module file a copy of the other.
+        let program = "/b/Program.build/Program.swiftmodule", tests = "/b/Program-testable.build/Program.swiftmodule"
+        let module = bytes("module"), other = bytes("other module")
+        var claims = ModuleRelocator.Claims()
+        #expect(claims.claim([program, tests], for: module) == nil)
+        #expect(claims.claim([tests, program], for: module) == true)
+        #expect(claims.claim([tests, program], for: other) == false)
+        // The files of another module are its own.
+        #expect(claims.claim(["/b/Kit.build/Kit.swiftmodule"], for: other) == nil)
+        #expect(claims.claim(["/b/Kit.build/Kit.swiftmodule"], for: module) == false)
+    }
+
     @Test("The rules that hold the records of files are found in one pass, with those that hold a checksum after one")
     func recordHolders() {
         let record = [UInt8](repeating: 1, count: 24), other = [UInt8](repeating: 2, count: 24)

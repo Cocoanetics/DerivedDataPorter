@@ -124,6 +124,22 @@ extension ModuleRelocator {
         return file
     }
 
+    /// Which emitted module goes into each file. Two targets can have byte for byte the same old
+    /// module, as a program and the variant its tests import can: each then finds the other's file
+    /// as a copy of its own, and the files go to the first of them.
+    struct Claims {
+        private var modules: [String: [UInt8]] = [:]
+
+        /// Gives `paths` to `module`; or, if another module has one of them already, whether that is
+        /// the same module, which then is in place with it.
+        mutating func claim(_ paths: [String], for module: [UInt8]) -> Bool? {
+            let taken = paths.compactMap { modules[$0] }
+            guard taken.isEmpty else { return taken.allSatisfy { $0 == module } }
+            for path in paths { modules[path] = module }
+            return nil
+        }
+    }
+
     /// Every Swift module file of a listing, by size.
     static func moduleFiles(in listing: TreeListing) -> [Int: [String]] {
         var result: [Int: [String]] = [:]

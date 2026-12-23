@@ -79,6 +79,7 @@ costs what it cost before the step existed; everything else is unaffected.
 | sources missing | A source file of the target is not where the driver would read it, typically in a seed whose checkout moved on since its last build. The driver could not plan the target, so it is not run; the target still gets its map derived from the other runs if they named all its paths. The file follows as a note. |
 | no module map, precompiled module missing | The old build's records of the target are incomplete. |
 | module not on record, module not writable, module missing | The module file cannot be replaced, or llbuild's record of it could not be corrected. |
+| module shared | The target's old module was byte for byte another target's, as a program's can be the one of the variant its tests import, and each file is a copy of the other. The other target's new module went into both, and this one's differs from it. Where the two new modules are the same, the target counts as unchanged. |
 
 The step runs the compiler recorded in the build folder, so the toolchain that built the folder
 has to be installed. `--skip-modules` turns it off: no compiler runs, and the first edit of each
