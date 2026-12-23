@@ -240,6 +240,41 @@ struct TaskStoreTests {
             #expect(again.rewritten == 0)
         }
     }
+
+    @Test("A record is rehashed by whichever plan of the folder wrote it", arguments: [0, 1])
+    func relocatesDriverRecordsOfEveryPlan(writer: Int) throws {
+        try withScratchFolder { folder in
+            let objects = folder + "/Objects-normal/arm64"
+            try makeFolder(objects)
+            // Two kinds of build in one folder, the second with another folder of headers, as
+            // `swift build` has it from pkg-config in another environment. Both name the record.
+            func plan(_ checkout: String, include: Int) -> TaskPlan {
+                var plan = TaskPlan(checkout: checkout)
+                plan.objects = objects
+                if include == 1 { plan.shared = "/work/Include" }
+                return plan
+            }
+            let (buildData, _) = try makeBuildData(of: plan("/work/AppA", include: 0), in: folder)
+            let second = buildData + "/fedcba9876543210fedcba9876543210.xcbuilddata"
+            try makeFolder(second)
+            try write(plan("/work/AppA", include: 1).taskStore, to: second + "/task-store.msgpack")
+            func hash(_ checkout: String) throws -> String {
+                let arguments = plan(checkout, include: writer).driverArguments.dropFirst(3)
+                return try #require(SwiftDriverRecord.argumentsHash(Array(arguments)))
+            }
+            let oldHash = try hash("/work/AppA")
+            let newHash = try hash("/work/AppB")
+            try write(bytes("priors\u{0}") + bytes(oldHash) + [0, 1, 2], to: objects + "/Tool-master.priors")
+
+            let mapping = try mapping()
+            Relocator.patchTree(at: buildData, mapping: mapping, tally: Tally())
+            let outcome = SwiftDriverRecord.relocate(buildData: buildData, mapping: mapping)
+            #expect(outcome.rewritten == 1)
+            #expect(outcome.unexplained == 0)
+            #expect(
+                try contents(of: objects + "/Tool-master.priors") == bytes("priors\u{0}") + bytes(newHash) + [0, 1, 2])
+        }
+    }
 }
 
 @Suite("Names of tasks that run a plugin's command")

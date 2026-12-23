@@ -12,8 +12,10 @@
 #    `swift build -c release`) and each run: the copy is relocated to a second set of
 #    equal-length paths without an index, then the index is prepared, then relocated with it.
 #    Each relocation runs under /usr/bin/time -l, into a fresh destination.
-# 3. With --build, `swift build` runs in each destination afterwards and the object files it
-#    writes are counted: a relocation that keeps the build incremental compiles few or none.
+# 3. With --build, `swift build --build-tests` runs in each destination afterwards (BUILD_ARGUMENTS
+#    replaces those options; build the seed the same way first, and in the same environment) and
+#    the sources it compiles are counted: a relocation that keeps the build incremental compiles
+#    few or none.
 #
 # Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
@@ -122,10 +124,14 @@ for (( number = 1; number <= ${#porters}; number++ )); do
             /usr/bin/time -l $porter relocate $arguments > "$log" 2> "$log.time"
             compiled=-
             if (( build )); then
-                # Swift Build names no compiled file in its output: count the object files it writes.
+                # Swift Build names no compiled file in its output. The compiler leaves an object file
+                # alone that comes out as it was, but writes a source's diagnostics every time: count
+                # those that stand beside an object file.
                 touch "$log.built"
-                (cd "${dest[1]}" && swift build --scratch-path "${dest[2]}" > "$log.build" 2>&1) || true
-                compiled=$(find "${dest[2]}" -name '*.o' -newer "$log.built" | wc -l | tr -d ' ')
+                (cd "${dest[1]}" && swift build ${=BUILD_ARGUMENTS---build-tests} --scratch-path "${dest[2]}" \
+                    > "$log.build" 2>&1) || true
+                compiled=$(find "${dest[2]}" -path '*/Objects-normal/*' -name '*.dia' -newer "$log.built" \
+                    | while read -r dia; do [[ -e ${dia%.dia}.o ]] && echo; done | wc -l | tr -d ' ')
             fi
             wall=$(awk '/ real /{print $1}' "$log.time")
             rss=$(awk '/maximum resident set size/{printf "%.2f", $1 / 1073741824}' "$log.time")
