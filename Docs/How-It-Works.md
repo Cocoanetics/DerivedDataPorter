@@ -34,7 +34,7 @@ A relocation has to make all three agree with what a build in the new location w
 | Remove logs | `Logs/` is deleted | Compressed, cannot be patched, not a build input |
 | Precompiled headers | The folder of a precompiled prefix header gets the number of the new place | Otherwise the header is precompiled again and every file that includes it compiled, see [Precompiled headers](#precompiled-headers) |
 | Derived caches | IndexStoreDB dropped; from the implicit module caches every precompiled Clang module, and each Swift module that names a moved path | Rebuilt on demand; a precompiled module is refused at another place, see [Modules](Modules.md) |
-| Patch files | Same-length replacement in place, mtime restored | Paths in every text and binary file, in four spellings |
+| Patch files | Same-length replacement in place, mtime restored | Paths in every text and binary file, in five spellings |
 | Debug name tables | Laid out again where a name holds a path | A debugger finds a name by its hash |
 | Coverage data | Lists of source files written again where they lie | They are compressed, and a coverage report names its files by them, see [Coverage data](#coverage-data) |
 | Code signatures | Page hashes of every patched Mach-O file redone | The kernel refuses a file whose pages do not match, see [Code signatures](#code-signatures) |
@@ -54,12 +54,18 @@ folders do that Xcode.app keeps for a package, see [Index](Index.md). `--from-ot
 `--to-other` give such a pair of paths. They are replaced like the others; the folder itself is
 not touched.
 
-### Paths in four spellings
+### Paths in five spellings
 
 A path does not always stand in a file as its bytes.
 
 - **Escaped.** `JSONEncoder` writes `/` as `\/`. Every path is searched and replaced in both
   spellings.
+- **With a backslash before each space.** File lists, which name the sources of a target, and
+  dependency files write a path that way, as a shell reads it. A path with a space, such as one
+  in `~/Library/Application Support`, is replaced in that spelling as well, so the old and the
+  new path need as many spaces. Left alone, a file list goes on naming the old checkout: the
+  first build writes it again and compiles what it lists, and the module step finds the sources
+  changed. Where the folder's name is distinctive, its own replacement covers this spelling.
 - **Relative to a folder above it.** Clang and the Swift compiler shorten the paths in the file
   table of debug information: what a source file's path has in common with the working directory
   becomes the directory, the rest the file name. A dependency that is checked out into
@@ -74,7 +80,7 @@ A path does not always stand in a file as its bytes.
   such a path is no run of bytes in the file. How many bits it takes depends only on its
   length, which is why an equally long path replaces it in place.
 
-A fifth spelling is compressed and is written again as a whole, see
+A sixth spelling is compressed and is written again as a whole, see
 [Coverage data](#coverage-data).
 
 ### A folder beside a moved one

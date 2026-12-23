@@ -158,6 +158,9 @@ struct PathMapping: Sendable {
     let identifierPrefix: Pair?
     /// The moved folders as they are written relative to a folder above them.
     let relativePatterns: [BytePattern]
+    /// The moved folders as file lists and dependency files write them, with a backslash before
+    /// each space, where the other patterns do not turn that spelling into the new one already.
+    let escapedPatterns: [BytePattern]
     /// Byte patterns, longest first so that a path nested in another is replaced as a whole.
     let patterns: [BytePattern]
     /// The hashes of moved paths that occur in file names, once the build folder has been read.
@@ -328,15 +331,28 @@ struct PathMapping: Sendable {
 
     /// Patterns that only find the old paths of the given folders, in both spellings, for
     /// searching without replacing. A path that goes on as the name of something beside the
-    /// folder is that neighbour's and is not found.
-    static func patterns(finding folders: [Pair]) -> [BytePattern] {
+    /// folder is that neighbour's and is not found. With `escaped`, a path with a space is also
+    /// found as file lists and dependency files write it.
+    static func patterns(finding folders: [Pair], escaped: Bool = false) -> [BytePattern] {
         folders.flatMap { folder in
-            [folder.old, folder.old.replacingOccurrences(of: "/", with: "\\/")].map {
-                BytePattern(
-                    old: Array($0.utf8), new: Array($0.utf8),
-                    siblings: .init(ofOld: folder.siblings.ofOld, ofNew: folder.siblings.ofOld))
+            let path = Array(folder.old.utf8)
+            var spellings = [
+                (path, folder.siblings.ofOld),
+                (Array(folder.old.replacingOccurrences(of: "/", with: "\\/").utf8), folder.siblings.ofOld),
+            ]
+            if escaped, shellEscaped(path) != path {
+                spellings.append((shellEscaped(path), folder.siblings.ofOld.map(shellEscaped)))
+            }
+            return spellings.map { spelling, siblings in
+                BytePattern(old: spelling, new: spelling, siblings: .init(ofOld: siblings, ofNew: siblings))
             }
         }
+    }
+
+    /// A path as file lists and dependency files write it, and the shell reads it: with a
+    /// backslash before each space.
+    static func shellEscaped(_ path: [UInt8]) -> [UInt8] {
+        path.flatMap { $0 == UInt8(ascii: " ") ? [UInt8(ascii: "\\"), $0] : [$0] }
     }
 
     /// The folders above two worktrees that differ while everything below them has the same name:
@@ -428,6 +444,34 @@ struct PathMapping: Sendable {
                   \(String(decoding: pattern.new, as: UTF8.self)) (\(pattern.new.count))
                 """)
         }
+        // File lists and dependency files write a space in a path as "\ ". A distinctive folder
+        // name turns that spelling into the new one as well; otherwise it gets a search of its own.
+        var escapedPatterns: [BytePattern] = []
+        for pair in pairs where pair.old != pair.new && pair.old.hasPrefix("/") {
+            let old = Self.shellEscaped(Array(pair.old.utf8)), new = Self.shellEscaped(Array(pair.new.utf8))
+            guard old.count == new.count else {
+                func spaces(_ path: String) -> Int { path.utf8.filter { $0 == UInt8(ascii: " ") }.count }
+                throw PorterError(
+                    """
+                    Paths must have as many spaces as each other, because file lists and dependency files \
+                    write a space as "\\ " and the longer spelling cannot be patched inside binary files:
+                      \(pair.old) (\(spaces(pair.old)))
+                      \(pair.new) (\(spaces(pair.new)))
+                    """)
+            }
+            guard old.count > pair.old.utf8.count else { continue }
+            var probe = old
+            for other in patterns where other.context == .anywhere { other.apply(to: &probe) }
+            guard probe != new else { continue }
+            escapedPatterns.append(
+                BytePattern(
+                    old: old, new: new,
+                    siblings: .init(
+                        ofOld: pair.siblings.ofOld.map(Self.shellEscaped),
+                        ofNew: pair.siblings.ofNew.map(Self.shellEscaped))))
+        }
+        self.escapedPatterns = escapedPatterns
+        patterns += escapedPatterns
         // After the others: a spelling that the patterns so far already turn into the new one,
         // as a distinctive folder name does, needs no search of its own.
         var relativePatterns: [BytePattern] = []
