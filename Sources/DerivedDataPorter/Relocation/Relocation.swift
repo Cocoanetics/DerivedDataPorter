@@ -470,6 +470,7 @@ extension Relocation {
                     : "\(modules.refreshed) of \(modules.targets) Swift modules emitted again"
                         + (modules.fromOldSources == 0
                             ? "" : " (\(modules.fromOldSources) from sources of the old worktree)")
+                        + (modules.patched == 0 ? "" : ", \(modules.patched) given the new names in place")
                         + ", \(modules.unchanged) unchanged, \(modules.renamedModules) precompiled modules renamed"
                         + (modules.derivedMaps == 0
                             ? "" : " (\(modules.derivedMaps) module maps derived without the driver)")

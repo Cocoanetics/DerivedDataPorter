@@ -3,6 +3,28 @@ import Foundation
 /// The explicit module maps of the module step: what driver runs found in them, and the maps of
 /// further targets made from that without running the driver.
 extension ModuleRelocator {
+    /// The explicit module map that the old build left for a target.
+    struct OldMap {
+        let path: String
+        let data: Data
+        /// Its module paths, by module name and kind of path.
+        let paths: [String: String]
+
+        init(path: String, data: Data) {
+            self.path = path
+            self.data = data
+            paths = modulePaths(in: data)
+        }
+
+        /// The paths of its precompiled Clang modules, by module name.
+        var clangPaths: [String: String] {
+            let kind = " clangModulePath"
+            return paths.reduce(into: [:]) { result, entry in
+                if entry.key.hasSuffix(kind) { result[String(entry.key.dropLast(kind.count))] = entry.value }
+            }
+        }
+    }
+
     /// The module paths of an explicit module map, by module name and kind of path.
     static func modulePaths(in map: Data) -> [String: String] {
         var result: [String: String] = [:]

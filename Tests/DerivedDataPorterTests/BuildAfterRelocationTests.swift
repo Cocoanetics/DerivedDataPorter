@@ -106,6 +106,12 @@ struct BuildAfterRelocationTests {
             // Alpha, Beta and Gamma, each with the plan that compiled it.
             #expect(report.buildRecords.rewritten == 3)
             #expect(report.buildRecords.unexplained == 0)
+            // Gamma imports the other two, whose modules get the new names without the compiler if
+            // it wrote them in a version of the format that is known.
+            let modules = TreeListing(root: oldScratch).files.filter { $0.hasSuffix("/Alpha.swiftmodule") }
+            let isKnown = try !modules.isEmpty && modules.allSatisfy { ModulePatch(try contents(of: $0)) != nil }
+            #expect(report.modules.patched == (isKnown ? 2 : 0))
+            #expect(report.modules.refreshed == (isKnown ? 0 : 2))
 
             var moment = Date()
             try build(new, into: newScratch, alpha: first, beta: second)
