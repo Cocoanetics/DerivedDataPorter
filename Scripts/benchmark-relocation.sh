@@ -27,6 +27,10 @@
 # PKG_CONFIG_PATH with $DL/lib/pkgconfig:/opt/homebrew/lib/pkgconfig, MC_DEPLOYMENT_LIBRARIES=$DL
 # and SWT_SF_SYMBOLS_ENABLED=0. Without them pkg-config gives the build other include folders,
 # and every target that links zstd or xz is compiled again. The module step reads them too.
+# The folder in .deployment-libraries has the name of the deployment target the seed was built for,
+# which changes: look for the one its task-store.msgpack names. That plan also names the folder
+# above the worktree. The copies here are below another one, so if a build compiles everything,
+# relocate the seed with --from-other and --to-other for that folder in the first relocation.
 #
 # Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,

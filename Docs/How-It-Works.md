@@ -43,7 +43,7 @@ A relocation has to make all three agree with what a build in the new location w
 | Source times | Aligned with the original checkout, git index refreshed | Inputs are compared by mtime |
 | Rule signatures | Recomputed in `build.db` | Otherwise every task re-runs |
 | Swift driver records | Arguments hash replaced in `*.priors` | Otherwise the first edit recompiles the module |
-| Modules | Precompiled modules renamed, Swift modules emitted again | Otherwise the first edit of a target recompiles every target that imports it, see [Modules](Modules.md) |
+| Modules | Precompiled modules renamed, their new names written into the Swift modules | Otherwise the first edit of a target recompiles every target that imports it, see [Modules](Modules.md) |
 | Plugins | Hash replaced in the records of compiled plugins and in the names of their build commands | Otherwise the plugins are compiled again, their build commands run again and what those generate is compiled again, see [Signatures](Signatures.md) |
 | Index units | Renamed; the unit of a precompiled module keeps its old name as well | Their names hash an absolute output path, see [Index](Index.md) |
 | Directory times | Restored from the original | `clonefile` stamps directories with the current time |
