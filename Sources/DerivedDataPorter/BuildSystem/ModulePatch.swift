@@ -126,7 +126,7 @@ struct ModulePatch {
         inTableAt start: Int, of bytes: UnsafeRawBufferPointer, blob: Range<Int>
     ) throws -> [Int] {
         func number(at offset: Int, bytes count: Int) throws -> Int {
-            guard offset >= 0, offset + count <= blob.count,
+            guard offset >= 0, offset <= blob.count - count,
                 let value = BitstreamReader.number(at: (blob.lowerBound + offset) * 8, width: count * 8, in: bytes)
             else { throw BitstreamReader.Malformed() }
             return Int(value)

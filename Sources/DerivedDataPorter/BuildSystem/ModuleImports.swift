@@ -42,7 +42,7 @@ struct ModuleImports {
                 // the size and the time of the file. The name, a signature and the path are the blob.
                 guard isKnown, record.values.count >= 6, let blob = record.blob,
                     let length = Int(exactly: record.values[2]), let size = Int(exactly: record.values[4]),
-                    length + signatureLength <= blob.range.count
+                    length <= blob.range.count - signatureLength
                 else { throw BitstreamReader.Malformed() }
                 let name = module[blob.range.lowerBound..<blob.range.lowerBound + length]
                 sizes[String(decoding: name, as: UTF8.self)] = size

@@ -108,7 +108,7 @@ struct ModulePatchTests {
     /// A module built against `Foundation` and `zlib` with file names that have these hashes.
     private func module(
         foundation: String, zlib: String, version: [Int] = [0, 1003], indexRecord: Int? = nil,
-        note: String = "nothing"
+        note: String = "nothing", tableStart: Int? = nil
     ) -> [UInt8] {
         var writer = BitstreamWriter(signature: [0xe2, 0x9c, 0xa8, 0x0e])
         let files = [("Foundation", "Foundation-\(foundation).pcm"), ("zlib", "zlib-\(zlib).pcm")]
@@ -145,7 +145,7 @@ struct ModulePatchTests {
                 writer.list(4, places + [0])
                 writer.blob(5, bytes("identifiers of declarations"), after: [0])
                 let table = self.table(from: ["load", "description"], to: Array(places.prefix(2)))
-                writer.blob(6, table.contents, after: [table.start])
+                writer.blob(6, table.contents, after: [tableStart ?? table.start])
                 if let indexRecord { writer.record(indexRecord, [1]) }
             }
         }
@@ -223,6 +223,11 @@ struct ModulePatchTests {
         for length in stride(from: 0, to: whole.count, by: 4) { #expect(ModulePatch(Array(whole[..<length])) == nil) }
     }
 
+    @Test("A module whose table begins past its end is not patched", arguments: [1 << 20, Int.max - 4, Int.max])
+    func refusesTableOutside(start: Int) {
+        #expect(ModulePatch(module(foundation: "1", zlib: "2", tableStart: start)) == nil)
+    }
+
     @Test("A module that names one no map has, or one with two new names, is not patched")
     func needsEveryName() throws {
         let patch = try #require(ModulePatch(module(foundation: "1", zlib: "2")))
@@ -236,7 +241,9 @@ struct ModulePatchTests {
 @Suite("What precompiled modules were built against")
 struct ModuleImportsTests {
     /// Writes a precompiled module that imports others, each with a size.
-    private func write(_ imports: [(name: String, size: Int)], version: Int = 34, to path: String) throws {
+    private func write(
+        _ imports: [(name: String, size: Int)], version: Int = 34, nameLength: Int? = nil, to path: String
+    ) throws {
         var writer = BitstreamWriter(signature: bytes("CPCH"))
         writer.block(15) { writer in
             writer.record(1, [version, 0, 21, 0])
@@ -245,7 +252,7 @@ struct ModuleImportsTests {
                 let file = bytes("/out/" + name + ".pcm")
                 writer.blob(
                     4, bytes(name) + [UInt8](repeating: 0, count: 20) + file,
-                    after: [5, 178_078, name.utf8.count, 0, size, 0, 0, file.count])
+                    after: [5, 178_078, nameLength ?? name.utf8.count, 0, size, 0, 0, file.count])
             }
         }
         try DerivedDataPorterTests.write(writer.contents, to: path)
@@ -268,6 +275,14 @@ struct ModuleImportsTests {
 
             try DerivedDataPorterTests.write(try contents(of: lower) + [0, 0, 0, 0], to: lower)
             #expect(!ModuleImports.match(["Upper": upper, "Lower": lower], imports: imports()))
+        }
+    }
+
+    @Test("A module that states a longer name than it has says nothing", arguments: [1 << 20, Int.max - 20, Int.max])
+    func needsWholeName(length: Int) throws {
+        try withScratchFolder { root in
+            try write([("Lower", 8)], nameLength: length, to: root + "/Upper.pcm")
+            #expect(ModuleImports(ofModuleAt: root + "/Upper.pcm") == nil)
         }
     }
 
