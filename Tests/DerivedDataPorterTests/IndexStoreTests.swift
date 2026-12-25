@@ -120,6 +120,54 @@ struct IndexStoreTests {
         }
     }
 
+    @Test("A unit that an earlier stay at the new place left gives way to the one of the last build")
+    func replacesOlderUnits() throws {
+        try withScratchFolder { folder in
+            let old = folder + "/AppA"
+            let new = folder + "/AppB"
+            let units = new + "/.build/index/store/v5/units"
+            let modules = "/.build/out/ExplicitPrecompiledModules/"
+            try makeFolder(units)
+            let mapping = try PathMapping(pairs: [.init(old: old, new: new)])
+            func path(_ output: String) -> String {
+                units + "/" + IndexStoreRelocator.unitName(forOutputPath: output)
+            }
+
+            // Units come in the order of the file system, so there are some for each order.
+            let names = (1...8).map { "Tool\($0)" }
+            for name in names {
+                // The module has had a first name, which is a link now, and one that it was compiled
+                // under again. At the new place it has the third.
+                let (first, second, third) = (
+                    modules + name + "-1.pcm", modules + name + "-2.pcm", modules + name + "-3.pcm"
+                )
+                try write([1, 2, 3], to: new + third)
+                for (link, target) in [(first, second), (second, third)] {
+                    try FileManager.default.createSymbolicLink(
+                        atPath: new + link, withDestinationPath: (target as NSString).lastPathComponent)
+                }
+                try write(unit([new, new + first, "/before"]), to: path(old + first))
+                try write(unit([new, new + second, "/last"]), to: path(old + second))
+                for output in [first, second, third] {
+                    try write(unit([new, "/left/" + name + "-9.pcm"]), to: path(new + output))
+                }
+            }
+
+            let listing = TreeListing(root: new + "/.build")
+            _ = IndexStoreRelocator.relocate(root: new + "/.build", mapping: mapping, listing: listing)
+            expectCurrent(listing, root: new + "/.build")
+            for name in names {
+                #expect(
+                    try inode(path(new + modules + name + "-1.pcm")) == inode(path(old + modules + name + "-1.pcm")))
+                for number in 2...3 {
+                    #expect(
+                        try inode(path(new + modules + name + "-\(number).pcm"))
+                            == inode(path(old + modules + name + "-2.pcm")))
+                }
+            }
+        }
+    }
+
     @Test("The caches that cannot be patched are removed, and only those")
     func dropsCaches() throws {
         try withScratchFolder { folder in

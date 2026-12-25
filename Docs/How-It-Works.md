@@ -202,7 +202,8 @@ A number has up to twenty digits, so the new one can be longer or shorter than t
 with its new length where the build system looks for the folder: in the manifest, the task
 store, the build description and the build database, which `ddporter` reads and writes as what
 they are. Files that only a compiler reads back, dependency files, scan results and index
-units, keep the old number and find the folder by a link under its old name.
+units, keep the old number and find the folder by a link under its old name. Once the build folder
+returns to a place, that link has the number the folder needs, and the folder takes its place.
 
 ### Names in debug information
 

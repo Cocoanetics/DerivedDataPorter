@@ -119,14 +119,14 @@ enum IndexStoreRelocator {
             guard !isCancelled() else { return }
             found.set(index, output(of: units[index].name, in: units[index].directory, mapping: mapping))
         }
-        var renamedOnto: Set<String> = []
+        // The names given to units so far. What was read of a unit that had one before is gone.
+        var given: Set<String> = []
         for (position, (unit, result)) in zip(units, found.all).enumerated() {
             // The units renamed before a stop are still noted in the listing.
             if position % 128 == 0, isCancelled() { break }
             let (directory, name) = unit
             let path = directory + "/" + name
-            // A unit renamed in place of this one replaced it, and what was read here is gone.
-            guard let result, !renamedOnto.contains(path) else { continue }
+            guard let result, !given.contains(path) else { continue }
             guard case .output(let candidate) = result else {
                 if case .unexplained = result { outcome.unexplainedUnits += 1 }
                 continue
@@ -138,8 +138,8 @@ enum IndexStoreRelocator {
                 // The units that depend on a module name its unit, and they are not written again:
                 // the unit of a module is found under its old name as well.
                 let isModule = !name[..<(name.lastIndex(of: "-") ?? name.endIndex)].hasSuffix(".o")
-                guard (isModule ? link(path, newPath) : rename(path, newPath)) == 0 else { continue }
-                renamedOnto.insert(newPath)
+                guard isModule ? addName(newPath, to: path) : rename(path, newPath) == 0 else { continue }
+                given.insert(newPath)
                 outcome.renamedUnits += 1
                 if isModule {
                     outcome.linkedUnits += 1
@@ -156,7 +156,9 @@ enum IndexStoreRelocator {
                 let folder = (candidate as NSString).deletingLastPathComponent
                 let renamed = target.hasPrefix("/") ? target : folder + "/" + target
                 let linkPath = directory + "/" + unitName(forOutputPath: renamed)
-                if link(newPath, linkPath) == 0 {
+                // The unit written for that very path, if there is one, is of a later compile.
+                if !given.contains(linkPath), addName(linkPath, to: newPath) {
+                    given.insert(linkPath)
                     outcome.linkedUnits += 1
                     linked.append(linkPath)
                 }
@@ -164,6 +166,17 @@ enum IndexStoreRelocator {
         }
         listing.update(renamedFiles: moved, addedFiles: linked)
         return outcome
+    }
+
+    /// Gives a unit one more name. In a folder that was at this place before, an older unit can have
+    /// it already.
+    private static func addName(_ name: String, to unit: String) -> Bool {
+        if link(unit, name) == 0 { return true }
+        let spare = name + ".ddporter"
+        guard errno == EEXIST, link(unit, spare) == 0 else { return false }
+        // Renaming does nothing if both are names of one file.
+        defer { unlink(spare) }
+        return rename(spare, name) == 0
     }
 
     /// What a unit file says about its name.

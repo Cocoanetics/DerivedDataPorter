@@ -98,7 +98,10 @@ enum PrecompiledHeaders {
             let old = folder.parent + "/" + folder.oldNumber, new = folder.parent + "/" + folder.newNumber
             var info = stat()
             guard lstat(old, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return false }
-            guard lstat(new, &info) != 0, Darwin.rename(old, new) == 0 else {
+            // In a folder that was at this place before, the number is there already: as a link that a
+            // later relocation left, or with a header from before the last build.
+            try? FileManager.default.removeItem(atPath: new)
+            guard Darwin.rename(old, new) == 0 else {
                 outcome.notes.append("Cannot rename \(old) to \(folder.newNumber); its header is precompiled again.")
                 return false
             }
