@@ -23,7 +23,8 @@ The unit of a precompiled module is asked for under more than one name. The unit
 on it name it as it was called when they were written, and they are not written again. The
 module step gives the module a new name and leaves the old one as a link, and a compiler asks
 for the unit of the path it was given. Such a unit therefore keeps its old name and gets every
-further one, as links to one file: 200 further names beside 138 renamed units in SwiftMCP.
+further one, as links to one file: 200 further names beside 138 renamed units in SwiftMCP. An
+older unit that has such a name from an earlier stay at the place is replaced.
 
 libIndexStore reads a relocated store like one that was built in place
 (`Scripts/audit/index-store.py`). For SwiftMCP's store after `swift build`:

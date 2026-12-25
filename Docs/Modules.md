@@ -44,7 +44,7 @@ modules, for Xcode builds and for `swift build`:
 | Part | What |
 | --- | --- |
 | Plan | The Swift driver that built the target is run again with the arguments Swift Build recorded, plus `-driver-print-jobs`. It scans the dependencies at the new place and writes the target's explicit module map; no job runs. |
-| Rename | Comparing that map with the one of the old build gives the old and the new name of every precompiled module. The file gets the new name. The old name stays as a relative link to it: other precompiled modules and the debug information of object files still use it, and Clang refuses a module it finds in two files. |
+| Rename | Comparing that map with the one of the old build gives the old and the new name of every precompiled module. The file gets the new name, whatever has that name already. The old name stays as a relative link to it: other precompiled modules and the debug information of object files still use it, and Clang refuses a module it finds in two files. |
 | Emit | If another target imports the target's module, the one job that only emits the module is run, with every output sent to a scratch directory. The compiler finds every imported module as the old build left it. |
 | Place | The emitted module replaces the old one and every byte-identical copy of it (inode, permissions and times stay). The size llbuild remembers for those files is corrected in `build.db`, and the new module map replaces the old one. |
 
@@ -53,6 +53,41 @@ that import it would no longer match it. So it is emitted from the sources the o
 compiled: a file that differs in the new checkout is read from the old checkout, provided it is
 still there as it was built. The files the job read are compared with llbuild's records
 afterwards; if one of them changed since the build, the result is discarded.
+
+### Names that are there already
+
+A build folder that is relocated again and again returns to places it was at before. Each place
+has its own name for a module, so names of the last stay are there: links that later moves left,
+and files that no planned target named when the folder moved on.
+
+Such a file is not the one the targets were compiled with, but as a rule an older one. The
+compiler compares the size of a module with the one that its importers recorded and refuses it:
+"module file … is out of date and needs to be rebuilt". No build gets past that. The driver asks
+for a module under this one name and goes by times, and the older file is older than all that
+import it.
+
+So the file that the map of the old build names gets the new name in any case, and keeps its size
+and its time. Another free name would not help, as the driver would not look for it. Nor would a
+comparison: of two files with one size the compiler takes either, and would silently be given the
+older one. What the old names lead to is looked up before the first file moves, since the new
+name of one module can be the old name of another.
+
+In these cases the step removes the module, with a note, and the next build compiles it and what
+imports it:
+
+- The maps of two targets name files of different sizes for one new name.
+- The file that the old map names is gone, and another one has the new name.
+- The replaced file was the newer one and had another size. What was compiled with it looks up to
+  date beside the older one.
+- The compiler refuses a module in a module job. The folder was in this state before the move.
+
+The links of earlier moves stay. Precompiled modules, the debug information of object files, index
+units and the maps of targets that are never planned name a module as it was called when they were
+written, however many moves ago. Only a search of the whole folder could tell which names nothing
+uses any more. A module has at most one link for each other place the folder was at, and macOS
+follows 32 in a row; the step itself follows any number.
+
+### What it leaves out
 
 What the step leaves out, because it cannot matter:
 
