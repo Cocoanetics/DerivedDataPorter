@@ -286,6 +286,32 @@ struct ModuleRenamerTests {
         }
     }
 
+    @Test("A module that the compiler refused is removed")
+    func refusedModule() throws {
+        try withScratchFolder { root in
+            let modules = Modules(root: root)
+            try modules.write("zlib-OLD", "not what CZlib was compiled with", at: 1000)
+            let renamer = ModuleRelocator.Renamer(root: root, oldNames: [modules.path("zlib-OLD")])
+            #expect(renamer.rename(modules.pairs([("zlib-OLD", "zlib-NEW")])))
+            // As the Swift compiler prints it for a terminal and for a file, and other lines beside it.
+            let reason = "is out of date and needs to be rebuilt: module file has a different size than expected"
+            let refused = ModuleRelocator.refusedModules(
+                in: """
+                    <unknown>:0: \u{1B}[1;31merror: \u{1B}[1;39mmodule file '\(modules.path("zlib-NEW"))' \(reason)
+                    <unknown>:0: error: module file '/elsewhere/zlib-NEW.pcm' \(reason)
+                    <unknown>:0: note: imported by module 'CZlib' in '\(modules.path("CZlib-NEW"))'
+                    <unknown>:0: error: missing required module 'CZlib'
+                    """)
+            #expect(refused == [modules.path("zlib-NEW"), "/elsewhere/zlib-NEW.pcm"])
+            renamer.refuse(refused)
+            // The other module jobs of the step still have it.
+            #expect(modules.isThere("zlib-NEW"))
+            renamer.finish()
+            #expect(!modules.isThere("zlib-NEW"))
+            #expect(renamer.removed == [modules.path("zlib-NEW")])
+        }
+    }
+
     @Test("A path of a module map that is no compiled module is left as it is")
     func leavesOtherFiles() throws {
         try withScratchFolder { root in

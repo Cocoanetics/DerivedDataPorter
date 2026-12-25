@@ -79,6 +79,7 @@ imports it:
 - The file that the old map names is gone, and another one has the new name.
 - The replaced file was the newer one and had another size. What was compiled with it looks up to
   date beside the older one.
+- The compiler refuses a module in a module job. The folder was in this state before the move.
 
 The links of earlier moves stay. Precompiled modules, the debug information of object files, index
 units and the maps of targets that are never planned name a module as it was called when they were

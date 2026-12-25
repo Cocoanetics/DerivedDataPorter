@@ -202,4 +202,19 @@ struct BuildAfterRelocationTests {
             #expect(try buildAfterEdit(at: first) == ["Alpha1"])
         }
     }
+
+    @Test("A folder in which the modules do not match any more builds again after a move")
+    func removesRefusedModule() throws {
+        try withScratchFolder { root in
+            let (first, second) = (Place(1, below: root), Place(2, below: root))
+            try buildFirst(at: first)
+            // What a relocation could leave before older modules gave way. Many modules import this one.
+            // With its time it looks up to date to the driver, and so do they.
+            let name = try #require(try first.moduleNames().first { $0.hasPrefix("_DarwinFoundation1-") })
+            try first.putOtherModule(at: name, like: name, secondsBefore: 0)
+
+            #expect(try move(first, to: second).modulesLeftAlone == ["module job failed": 1])
+            #expect(try buildAfterEdit(at: second).contains("Alpha1"))
+        }
+    }
 }

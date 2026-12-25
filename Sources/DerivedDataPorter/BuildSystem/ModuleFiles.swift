@@ -143,6 +143,12 @@ extension ModuleRelocator {
             lock.withLock { pairs.filter { !rename($0.old, to: $0.new) }.isEmpty }
         }
 
+        /// Takes note of modules that the compiler refused in a module job, for `finish` to remove.
+        /// The next build would end there as well.
+        func refuse(_ names: [String]) {
+            lock.withLock { doubtful.formUnion(names.filter { $0.hasPrefix(root + "/") }) }
+        }
+
         /// Removes each new name that may not lead to what every importer of the module was compiled
         /// with. The next build compiles a missing module again, and all that import it. Until then
         /// the module jobs of this step use it, so none may run any more.
@@ -282,6 +288,18 @@ extension ModuleRelocator {
                 : folder + "/" + target
         }
         return nil
+    }
+
+    /// The precompiled modules that a compiler refused, by what it printed, because a module that
+    /// imports them was compiled with another file. The driver goes by times and does not see that.
+    /// So once a folder is in this state, no build there gets past it, and every move takes it along.
+    static func refusedModules(in output: String) -> [String] {
+        output.split(separator: "\n").compactMap { line in
+            guard let end = line.range(of: "' is out of date and needs to be rebuilt"),
+                let start = line[..<end.lowerBound].range(of: "module file '", options: .backwards)
+            else { return nil }
+            return String(line[start.upperBound..<end.lowerBound])
+        }
     }
 
     /// Whether two paths are names of one compiled module: they differ at most in their folder and in
