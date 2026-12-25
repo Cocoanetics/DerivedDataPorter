@@ -142,12 +142,13 @@ enum ModuleRelocator {
             else { return nil }
             return (path, data)
         }
+        let oldNames = oldMaps.map { map in map.map { Set(modulePaths(in: $0.data).values) } }
         // A target without sources, or with one missing, is never planned, so it names no path for
         // the others. A seed whose checkout moved on since its last build has such targets.
         let driven = drivenTargets(
             needingJob: prepared.map { $0?.needsJob ?? false },
-            paths: zip(prepared, oldMaps).map { sources, oldMap in
-                sources == nil || sources?.missing != nil ? [] : oldMap.map { Set(modulePaths(in: $0.data).values) }
+            paths: zip(prepared, oldNames).map { sources, names in
+                sources == nil || sources?.missing != nil ? [] : names
             })
         let planned = Slots<Planned>(count: items.count)
         let plannedAt = Slots<Date>(count: items.count)
@@ -156,7 +157,7 @@ enum ModuleRelocator {
         // module it imports is still the one of the old build. Nothing that the other driver runs
         // read changes with that, and a module job takes longer than a driver run: emitting is over
         // when the longest one is, not that long after the last driver run.
-        let renamer = Renamer(root: root)
+        let renamer = Renamer(root: root, oldNames: oldNames.reduce(into: []) { $0.formUnion($1 ?? []) })
         let emitted = Slots<Emitted>(count: items.count)
         func runDrivers(for indices: [Int]) {
             ScanPool.concurrentPerform(iterations: indices.count, scheduling: scheduling) { position in
@@ -248,8 +249,15 @@ enum ModuleRelocator {
             }
             emitted.set(index, status)
         }
+        renamer.finish()
         outcome.renamedModules = renamer.count
-        listing.update(renamedFiles: renamer.moved, addedSymlinks: renamer.linked)
+        let removed = renamer.removed
+        if !removed.isEmpty {
+            outcome.notes.append(
+                "compiled again by the next build, as what imports them may not match these modules: "
+                    + removed.map { ($0 as NSString).lastPathComponent }.sorted().joined(separator: ", "))
+        }
+        listing.update(renamedFiles: renamer.moved, removed: removed, addedSymlinks: renamer.linked)
 
         // 4. Each module in place of the old one and of its copies, with the size llbuild remembers.
         // Where they go is known before the first is put there. Then the rules that hold the records

@@ -283,8 +283,9 @@ compute, in three ways:
   the task store, and whole relocations of a small build folder in SwiftPM's and in Xcode's
   layout, through the library and through the built `ddporter`.
 
-Not covered by them are the module step and the folder numbers of precompiled headers, which
-need a real build; the scripts below try those.
+The module step needs a real build. One suite makes a small package, relocates its build and
+builds again; what the step does for each kind of target, and the numbers of the folders of
+precompiled headers, only the scripts below try.
 
 `Sample/` is the small SwiftUI app used for the measurements, `SampleHeaders/` a project with
 a prefix header. The scripts in `Scripts/` reproduce the measurements, and

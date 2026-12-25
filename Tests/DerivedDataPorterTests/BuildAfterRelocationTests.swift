@@ -121,4 +121,85 @@ struct BuildAfterRelocationTests {
             #expect(compiled(in: newScratch, since: moment) == ["Alpha1", "Beta1"])
         }
     }
+
+    /// A checkout and its build folder at one of several places.
+    private struct Place {
+        let checkout: String
+        let scratch: String
+        let include: String
+
+        init(_ number: Int, below root: String) {
+            checkout = root + "/work/Multi-agent-0\(number)"
+            scratch = root + "/scratch/Multi-agent-0\(number)"
+            include = root + "/include"
+        }
+
+        /// The folder of the modules of the SDK, and what is in it.
+        var modules: String { scratch + "/out/SDKExplicitPrecompiledModules/" }
+        func moduleNames() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: modules).filter { $0.hasSuffix(".pcm") }
+        }
+
+        /// Puts a module of another size under a name, one compiled so many seconds before.
+        func putOtherModule(at name: String, like used: String, secondsBefore: Int) throws {
+            let contents = try contents(of: modules + used) + bytes("other\n")
+            let state = try FileState(modules + used)
+            try FileManager.default.removeItem(atPath: modules + name)
+            try write(contents, to: modules + name)
+            try setModificationTime(
+                of: modules + name, seconds: state.modifiedSeconds - secondsBefore,
+                nanoseconds: state.modifiedNanoseconds)
+        }
+    }
+
+    /// The source that imports a module of the SDK, which is built from many others.
+    private static let importer = "/Sources/Alpha/Alpha1.swift"
+
+    private func buildFirst(at place: Place) throws {
+        try makeFolder(place.include)
+        try makePackage(at: place.checkout)
+        try write(
+            "import Darwin\n\npublic func alpha1() -> Int { Int(getpid()) }\n", to: place.checkout + Self.importer)
+        try build(place.checkout, into: place.scratch, alpha: place.include, beta: place.include)
+    }
+
+    private func move(_ old: Place, to new: Place) throws -> Relocation.Report {
+        try FileManager.default.copyItem(atPath: old.checkout, toPath: new.checkout)
+        let report = try Relocation(
+            oldWorktree: old.checkout, newWorktree: new.checkout, oldBuildFolder: old.scratch,
+            newBuildFolder: new.scratch
+        ).run()
+        for folder in [old.checkout, old.scratch] { try FileManager.default.removeItem(atPath: folder) }
+        return report
+    }
+
+    /// Edits the source that imports the module and builds; returns the sources that were compiled.
+    private func buildAfterEdit(at place: Place) throws -> [String] {
+        let source = place.checkout + Self.importer
+        try write(try contents(of: source) + bytes("// edited\n"), to: source)
+        let moment = Date()
+        try build(place.checkout, into: place.scratch, alpha: place.include, beta: place.include)
+        return compiled(in: place.scratch, since: moment)
+    }
+
+    @Test("Older modules that an earlier stay left under the new names give way to those of the last build")
+    func replacesOlderModules() throws {
+        try withScratchFolder { root in
+            let (first, second) = (Place(1, below: root), Place(2, below: root))
+            try buildFirst(at: first)
+            #expect(try move(first, to: second).modulesLeftAlone == [:])
+            // At the second place the names of the first one are links. A stay there can leave files instead.
+            var links = 0
+            for name in try second.moduleNames() {
+                guard let used = try? FileManager.default.destinationOfSymbolicLink(atPath: second.modules + name)
+                else { continue }
+                try second.putOtherModule(at: name, like: used, secondsBefore: 60)
+                links += 1
+            }
+            #expect(links > 0)
+
+            #expect(try move(second, to: first).modulesLeftAlone == [:])
+            #expect(try buildAfterEdit(at: first) == ["Alpha1"])
+        }
+    }
 }

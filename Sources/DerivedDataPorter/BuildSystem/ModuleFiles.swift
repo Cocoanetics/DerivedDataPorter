@@ -64,64 +64,238 @@ extension ModuleRelocator {
 
     /// Gives precompiled modules their new names for plans on any thread, one plan at a time, and
     /// keeps what the listing is to learn of it.
+    ///
+    /// The maps of the old build say which files its targets were compiled with. Those files get
+    /// the new names, whatever has them already. In a folder that was at this place before, that can
+    /// be an older file of the same module. The compiler refuses it for a module that was compiled
+    /// with the other one, and the driver does not see that coming: it goes by names and times, and
+    /// takes the older file for up to date.
+    ///
+    /// A file keeps its size and its time. The compiler compares the one with what the importers of
+    /// the module recorded, the driver the other with the times of the importers.
     final class Renamer: @unchecked Sendable {
+        /// A file that old names lead to.
+        private final class Module {
+            /// Where it was when the step began, and where it is.
+            let origin: String
+            var path: String
+            let stamp: FileStamp
+            /// Whether `path` is a new name. The file stays there: a module job may be reading it.
+            var hasNewName = false
+
+            init(path: String, stamp: FileStamp) {
+                origin = path
+                self.path = path
+                self.stamp = stamp
+            }
+        }
+
         private let lock = NSLock()
         private let root: String
-        private var failed: Set<String> = []
-        private var renamed: [String: String] = [:]
-        private var links: [String] = []
+        /// What each old name led to when the step began.
+        private var modules: [String: Module] = [:]
+        /// The same files by where they are.
+        private var places: [String: Module] = [:]
+        /// What each new name leads to.
+        private var holders: [String: Module] = [:]
+        /// Files of the old build that a name led to before another one got it.
+        private var displaced: [(name: String, module: Module)] = []
+        /// New names whose file is gone.
+        private var missing: Set<String> = []
+        /// New names that may not lead to what every importer of the module was compiled with.
+        private var doubtful: Set<String> = []
+        private var links: Set<String> = []
+        private var unlinked: Set<String> = []
         private var renames = 0
 
-        init(root: String) { self.root = root }
+        /// - Parameter names: The module paths of all old maps. What they lead to is looked up here,
+        ///   before the first file moves: the new name of one module can be the old name of another.
+        init(root: String, oldNames names: Set<String>) {
+            self.root = root
+            for name in names {
+                guard let (path, stamp) = ModuleRelocator.file(at: name, below: root) else { continue }
+                let module = places[path] ?? Module(path: path, stamp: stamp)
+                places[path] = module
+                modules[name] = module
+            }
+        }
 
         /// Listed files that have another name now, by the name they were listed with.
-        var moved: [String: String] { lock.withLock { renamed } }
-        /// Where a renamed file was, which is a link now.
-        var linked: [String] { lock.withLock { links } }
+        var moved: [String: String] {
+            lock.withLock {
+                modules.values.reduce(into: [:]) { result, module in
+                    guard module.hasNewName, module.path != module.origin, !unlinked.contains(module.path)
+                    else { return }
+                    result[module.origin] = module.path
+                }
+            }
+        }
+        /// Where a renamed file was, and further new names of one, which are links now.
+        var linked: [String] { lock.withLock { links.sorted() } }
+        /// New names that `finish` left without a file.
+        var removed: Set<String> { lock.withLock { unlinked } }
         /// How many files were renamed.
         var count: Int { lock.withLock { renames } }
 
-        /// Renames what is not there under its new name yet; returns whether every new name is there.
+        /// Gives what the old names lead to the new names; returns whether every new name has its file.
         func rename(_ pairs: [(old: String, new: String)]) -> Bool {
+            // All of them, also after one that fails: the next build uses the others.
+            lock.withLock { pairs.filter { !rename($0.old, to: $0.new) }.isEmpty }
+        }
+
+        /// Removes each new name that may not lead to what every importer of the module was compiled
+        /// with. The next build compiles a missing module again, and all that import it. Until then
+        /// the module jobs of this step use it, so none may run any more.
+        func finish() {
             lock.withLock {
-                for pair in pairs where !FileManager.default.fileExists(atPath: pair.new) {
-                    guard let moving = ModuleRelocator.move(pair.old, to: pair.new, below: root) else {
-                        failed.insert(pair.new)
-                        continue
-                    }
-                    renames += 1
-                    // A link may lead there by `..`; the listing has every path as the tree has it.
-                    let file = URL(fileURLWithPath: moving).standardized.path
-                    // A file that an earlier rename here gave its name keeps the name it was listed with.
-                    renamed[renamed.first(where: { $0.value == file })?.key ?? file] = pair.new
-                    links.append(file)
+                for (name, module) in displaced where !module.hasNewName {
+                    if module.path != module.origin { unlink(module.path) }
+                    if holders[name].map({ $0.stamp.size != module.stamp.size }) == true { doubtful.insert(name) }
                 }
-                return !pairs.contains { failed.contains($0.new) }
+                doubtful.formUnion(missing.filter { holders[$0] == nil })
+                for name in doubtful where unlink(name) == 0 {
+                    links.remove(name)
+                    unlinked.insert(name)
+                }
             }
+        }
+
+        private func rename(_ old: String, to new: String) -> Bool {
+            let module = modules[old]
+            if let module, module.path == new {
+                module.hasNewName = true
+                if holders[new] == nil { holders[new] = module }
+                return true
+            }
+            // A map also has the paths of files that are no compiled modules, such as a package's
+            // `module.modulemap`, and of modules outside the build folder, which other builds use too.
+            guard new.hasPrefix(root + "/"), ModuleRelocator.areNamesOfOneModule(old, new) else {
+                return FileManager.default.fileExists(atPath: new)
+            }
+            guard let module else {
+                missing.insert(new)
+                return false
+            }
+            let left = holders[new] == nil ? ModuleRelocator.file(at: new, below: root) : nil
+            var isFree = true
+            if let holder = holders[new] {
+                // Two targets were compiled with different files, which the compiler tells apart by
+                // their size. The newer one is of the last build.
+                if holder.stamp.size != module.stamp.size { doubtful.insert(new) }
+                if holder.stamp.modified >= module.stamp.modified { return true }
+            } else if let other = modules[new] ?? left.flatMap({ places[$0.path] }) {
+                // Another target was compiled with this file, which may still get a new name of its own.
+                if other !== module {
+                    displaced.append((new, other))
+                    isFree = other.path != new || setAside(other)
+                }
+            } else if let left, left.stamp.size != module.stamp.size, left.stamp.modified > module.stamp.modified {
+                // What was compiled with this newer file is newer as well than the one that takes its
+                // place, so the driver would not compile it again.
+                doubtful.insert(new)
+            }
+            guard isFree, module.hasNewName ? link(new, to: module.path) : move(module, to: new) else {
+                doubtful.insert(new)
+                return false
+            }
+            holders[new] = module
+            return true
+        }
+
+        /// Gives a file its new name in place of whatever has it, and leaves a link under the old one.
+        private func move(_ module: Module, to new: String) -> Bool {
+            let former = module.path
+            // The old name of a file that was set aside belongs to another module.
+            guard former == module.origin else { return put(module, at: new) }
+            // The link comes first: without its old name the module would be missing wherever that
+            // name is still used.
+            guard let spare = spareLink(for: former, to: new) else { return false }
+            guard put(module, at: new), Darwin.rename(spare, former) == 0 else {
+                unlink(spare)
+                return false
+            }
+            links.insert(former)
+            return true
+        }
+
+        private func put(_ module: Module, at new: String) -> Bool {
+            guard Darwin.rename(module.path, new) == 0 else { return false }
+            places[module.path] = nil
+            places[new] = module
+            module.path = new
+            module.hasNewName = true
+            links.remove(new)
+            renames += 1
+            return true
+        }
+
+        /// Keeps a file under a name that nothing uses, until its own new name is known.
+        private func setAside(_ module: Module) -> Bool {
+            let spare = Self.spareName(beside: module.path)
+            guard Darwin.rename(module.path, spare) == 0 else { return false }
+            places[module.path] = nil
+            places[spare] = module
+            module.path = spare
+            return true
+        }
+
+        /// Leaves a link in place of whatever has the name.
+        private func link(_ name: String, to file: String) -> Bool {
+            guard let spare = spareLink(for: name, to: file) else { return false }
+            guard Darwin.rename(spare, name) == 0 else {
+                unlink(spare)
+                return false
+            }
+            links.insert(name)
+            return true
+        }
+
+        /// A link that is yet to be renamed to `name`.
+        private func spareLink(for name: String, to file: String) -> String? {
+            let spare = Self.spareName(beside: name)
+            let folder = (name as NSString).deletingLastPathComponent
+            let isSibling = (file as NSString).deletingLastPathComponent == folder
+            return symlink(isSibling ? (file as NSString).lastPathComponent : file, spare) == 0 ? spare : nil
+        }
+
+        private static func spareName(beside path: String) -> String {
+            (path as NSString).deletingLastPathComponent + "/.ddporter-" + UUID().uuidString
         }
     }
 
-    /// Gives a file of the build folder a new name and leaves the old name as a link to it.
-    /// Returns where the file was, which is `old` unless that is a link already, or nil.
-    static func move(_ old: String, to new: String, below root: String) -> String? {
+    /// The file that a path of the build folder leads to. An earlier move left its old name as a link
+    /// to the new one, which is a link itself after the next move, and so on. All of these names have
+    /// to follow the module: a compiler that builds it again replaces the file, not what a link names.
+    static func file(at path: String, below root: String) -> (path: String, stamp: FileStamp)? {
+        var path = path
+        var passed: Set<String> = []
         // Modules outside the build folder belong to other builds as well.
-        guard old.hasPrefix(root + "/"), new.hasPrefix(root + "/") else { return nil }
-        // The old name may be a link that an earlier move left. The file is what gets the new name:
-        // a compiler that builds the module again replaces the file, and every name has to follow.
-        var file = old
-        for _ in 0..<16 {
-            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: file) else { break }
-            file = target.hasPrefix("/") ? target : (file as NSString).deletingLastPathComponent + "/" + target
+        while path.hasPrefix(root + "/"), passed.insert(path).inserted {
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else {
+                return FileStamp(path: path).map { (path, $0) }
+            }
+            let folder = (path as NSString).deletingLastPathComponent
+            // A link may lead there by `..`; the listing has every path as the tree has it.
+            path =
+                target.contains("/")
+                ? URL(fileURLWithPath: target.hasPrefix("/") ? target : folder + "/" + target).standardized.path
+                : folder + "/" + target
         }
-        guard file.hasPrefix(root + "/"), rename(file, new) == 0 else { return nil }
-        let directory = (new as NSString).deletingLastPathComponent
-        let isSibling = (file as NSString).deletingLastPathComponent == directory
-        if symlink(isSibling ? (new as NSString).lastPathComponent : new, file) != 0 {
-            // Without its old name the module would be missing wherever that name is still used.
-            rename(new, file)
-            return nil
+        return nil
+    }
+
+    /// Whether two paths are names of one compiled module: they differ at most in their folder and in
+    /// the hash that the driver adds, `zlib-<hash>.pcm`.
+    static func areNamesOfOneModule(_ first: String, _ second: String) -> Bool {
+        func parts(_ path: String) -> (module: Substring, suffix: Substring)? {
+            let name = path[(path.lastIndex(of: "/") ?? path.startIndex)...]
+            guard let dash = name.lastIndex(of: "-"), let dot = name[dash...].lastIndex(of: "."),
+                [".pcm", ".swiftmodule"].contains(name[dot...])
+            else { return nil }
+            return (name[..<dash], name[dot...])
         }
-        return file
+        guard let first = parts(first), let second = parts(second) else { return false }
+        return first == second
     }
 
     /// Which emitted module goes into each file. Two targets can have byte for byte the same old
