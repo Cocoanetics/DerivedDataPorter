@@ -9,15 +9,18 @@ import Foundation
 ///
 /// This step leaves the folder as the old build would have left it at the new place, without
 /// compiling a source file. For every Swift target that can be compiled again it asks the driver
-/// which jobs it would run there and gives the precompiled modules their new names. If another
-/// target imports the target's module, it runs the one job that emits that module and puts the
-/// result where the old module is. See Docs/Modules.md.
+/// which jobs it would run there, or derives that from what it asked for others, and gives the
+/// precompiled modules their new names. If another target imports the target's module, the module
+/// gets the new names in it, too: written into it by `ModulePatch`, or else by the one job that
+/// emits the module. The result goes where the old module is. See Docs/Modules.md.
 enum ModuleRelocator {
     struct Outcome {
         /// Swift targets that are built with explicit modules.
         var targets = 0
-        /// Targets whose module was emitted again and put in place.
+        /// Targets whose module the compiler emitted again, and that was put in place.
         var refreshed = 0
+        /// Targets whose module got the new names written into it, without a compiler run.
+        var patched = 0
         /// Targets whose module the move does not change, or that another target with byte for byte
         /// the same module put in place.
         var unchanged = 0
@@ -46,6 +49,7 @@ enum ModuleRelocator {
         mutating func add(_ other: Outcome) {
             targets += other.targets
             refreshed += other.refreshed
+            patched += other.patched
             unchanged += other.unchanged
             renamedModules += other.renamedModules
             derivedMaps += other.derivedMaps
@@ -126,23 +130,34 @@ enum ModuleRelocator {
 
         // A driver run costs about a second and a half. A module's new name follows from its old
         // one, and most targets use modules that others use too. So the driver plans the targets
-        // whose module is emitted again, and as few others as name every module path the rest use.
-        // The rest get their map from what those runs found, or from the driver if that is too little.
+        // whose module the compiler has to emit, and as few others as name every module path the
+        // rest use. The rest get their map from what those runs found, or from the driver if that
+        // is too little.
+        let maps = Slots<OldMap>(count: items.count)
+        ScanPool.concurrentPerform(iterations: items.count, scheduling: scheduling) { index in
+            guard let path = items[index].target.moduleMaps.first,
+                let data = FileManager.default.contents(atPath: path)
+            else { return }
+            maps.set(index, OldMap(path: path, data: data))
+        }
+        let oldMaps = maps.all
+        let oldNames = oldMaps.map { map in map.map { Set($0.paths.values) } }
+        let imports = moduleImports(
+            of: zip(items, oldMaps).filter { $0.0.emits }.compactMap { $0.1 }, scheduling: scheduling)
         let sources = Slots<Sources>(count: items.count)
         ScanPool.concurrentPerform(iterations: items.count, scheduling: scheduling) { index in
             guard !isCancelled() else { return }
             let item = items[index]
-            if let found = Sources(of: item.target, emits: item.emits, records: records[item.build], oldPath: oldPath) {
+            // The compiler refuses precompiled modules that do not match, and only its message says
+            // which are to be compiled again. So a target that has such modules gets its module job.
+            let isSound = oldMaps[index].map { ModuleImports.match($0.clangPaths, imports: imports) } ?? false
+            if let found = Sources(
+                of: item.target, emits: item.emits, patches: isSound, records: records[item.build], oldPath: oldPath)
+            {
                 sources.set(index, found)
             }
         }
         let prepared = sources.all
-        let oldMaps = items.map { item -> (path: String, data: Data)? in
-            guard let path = item.target.moduleMaps.first, let data = FileManager.default.contents(atPath: path)
-            else { return nil }
-            return (path, data)
-        }
-        let oldNames = oldMaps.map { map in map.map { Set(modulePaths(in: $0.data).values) } }
         // A target without sources, or with one missing, is never planned, so it names no path for
         // the others. A seed whose checkout moved on since its last build has such targets.
         let driven = drivenTargets(
@@ -170,9 +185,12 @@ enum ModuleRelocator {
                     scratch: scratch + "/\(index)")
                 planned.set(index, result)
                 plannedAt.set(index, Date())
-                guard case .plan(let plan) = result, plan.emits, plan.job != nil, plan.obstacle == nil,
-                    !isCancelled()
-                else { return }
+                guard case .plan(let plan) = result, plan.emits, !isCancelled() else { return }
+                if let module = patchedModule(plan, sources: sources, renamer: renamer) {
+                    emitted.set(index, module)
+                    return
+                }
+                guard plan.job != nil, plan.obstacle == nil else { return }
                 let module = emitModule(
                     plan, renamer: renamer, records: records[item.build], root: root, oldPath: oldPath)
                 emitted.set(index, module)
@@ -203,6 +221,15 @@ enum ModuleRelocator {
                     items[index].target, sources: sources, emits: items[index].emits, oldMap: oldMap, known: known,
                     scratch: scratch + "/\(index)")
             {
+                if case .plan(let plan) = derived, plan.emits, sources.patch != nil {
+                    if let module = patchedModule(plan, sources: sources, renamer: renamer) {
+                        emitted.set(index, module)
+                    } else if sources.obstacle == nil, sources.missing == nil {
+                        // The module names one that its target's map does not have.
+                        undriven.append(index)
+                        continue
+                    }
+                }
                 planned.set(index, derived)
                 outcome.derivedMaps += 1
             } else if let missing = sources.missing {
@@ -267,7 +294,7 @@ enum ModuleRelocator {
         var destinations: [Int: Destination] = [:]
         var claims = Claims()
         for (index, _, plan) in plans {
-            guard case .module(let module)? = results[index] else { continue }
+            guard case .module(let module, _)? = results[index] else { continue }
             var destination = destination(of: module, for: plan, among: candidates)
             // A module whose files another one goes to is in place with it if it is the same.
             if case .files(let places) = destination, let isSame = claims.claim(places.map(\.path), for: module) {
@@ -284,7 +311,7 @@ enum ModuleRelocator {
         }
         for (index, build, plan) in plans {
             switch results[index] {
-            case .module(let module)?:
+            case .module(let module, let isPatched)?:
                 let placement: Placement
                 switch destinations[index] ?? .nowhere(.refused("module missing")) {
                 case .files(let places):
@@ -294,8 +321,12 @@ enum ModuleRelocator {
                 switch placement {
                 case .placed(let changed):
                     builds[build].changedRules.formUnion(changed)
-                    outcome.refreshed += 1
-                    if !plan.oldSources.isEmpty { outcome.fromOldSources += 1 }
+                    if isPatched {
+                        outcome.patched += 1
+                    } else {
+                        outcome.refreshed += 1
+                        if !plan.oldSources.isEmpty { outcome.fromOldSources += 1 }
+                    }
                 case .unchanged: outcome.unchanged += 1
                 case .refused(let reason): skip(reason, plan.target)
                 }
@@ -574,12 +605,15 @@ extension ModuleRelocator {
 // MARK: - Planning
 
 extension ModuleRelocator {
-    /// Where the module job of a target reads its sources.
+    /// Where the module job of a target reads its sources, and whether it is needed at all.
     private struct Sources {
         /// Sources read from where the old build had them, because they changed at the new place.
         let asBuilt: [String: String]
         /// Why the module of the old build cannot be emitted, if it cannot.
         let obstacle: String?
+        /// The module of the old build, ready to get the new names; nil if only the compiler can give
+        /// it these.
+        let patch: ModulePatch?
         /// Whether the module is emitted again, which takes the job that the driver plans.
         let needsJob: Bool
         /// A source file that is not where the driver would read it, if one is not. The driver
@@ -587,7 +621,9 @@ extension ModuleRelocator {
         let missing: String?
 
         /// Nil for a target without sources.
-        init?(of target: Target, emits: Bool, records: FileRecords, oldPath: (String) -> String) {
+        init?(
+            of target: Target, emits: Bool, patches: Bool, records: FileRecords, oldPath: (String) -> String
+        ) {
             // The module has to be the one of the old build, or the targets that import it would not be
             // compiled against what they find. So it is emitted from the sources that build compiled: a
             // file that changed since is read where it was then, if it is still there as it was.
@@ -609,7 +645,9 @@ extension ModuleRelocator {
             self.asBuilt = asBuilt
             self.obstacle = obstacle
             missing = ModuleRelocator.missingSource(of: sources, readingFrom: asBuilt)
-            needsJob = emits && obstacle == nil && missing == nil
+            let module = emits && patches ? FileManager.default.contents(atPath: target.modulePath) : nil
+            patch = module.flatMap { ModulePatch([UInt8]($0)) }
+            needsJob = emits && patch == nil && obstacle == nil && missing == nil
         }
     }
 
@@ -758,10 +796,10 @@ extension ModuleRelocator {
                 oldSources: Set(sources.asBuilt.values), emits: emits, obstacle: sources.obstacle))
     }
 
-    /// The plan for a target whose module is not emitted, from what driver runs for other targets
+    /// The plan for a target whose module the compiler does not emit, from what driver runs for other targets
     /// found, or nil if they did not find every module path of its map.
     private static func derivedPlan(
-        _ target: Target, sources: Sources, emits: Bool, oldMap: (path: String, data: Data), known: KnownPaths,
+        _ target: Target, sources: Sources, emits: Bool, oldMap: OldMap, known: KnownPaths,
         scratch: String
     ) -> Planned? {
         guard let (map, renames) = derivedMap(from: oldMap.data, known: known) else { return nil }
@@ -772,7 +810,8 @@ extension ModuleRelocator {
         else { return nil }
         return .plan(
             Plan(
-                target: target, job: nil, newMap: newMap, oldMap: oldMap.path, renames: renames, paths: [],
+                target: target, job: nil, newMap: newMap, oldMap: oldMap.path, renames: renames,
+                paths: oldMap.paths.values.compactMap { path in known[path].map { (path, $0) } },
                 oldSources: [], emits: emits, obstacle: sources.obstacle))
     }
 }
@@ -781,10 +820,20 @@ extension ModuleRelocator {
 
 extension ModuleRelocator {
     private enum Emitted {
-        case module([UInt8])
+        /// The module, and whether the new names were written into the old one.
+        case module([UInt8], isPatched: Bool)
         /// No target imports the module.
         case notNeeded
         case failed(String, String?)
+    }
+
+    /// Gives the precompiled modules a plan names their new names, and the plan's module the same
+    /// names in it. That is the module of the old build whatever became of its sources since. Nil if
+    /// that takes the compiler.
+    private static func patchedModule(_ plan: Plan, sources: Sources, renamer: Renamer) -> Emitted? {
+        guard let module = sources.patch?.module(naming: plan.paths) else { return nil }
+        guard renamer.rename(plan.renames) else { return .failed("precompiled module missing", nil) }
+        return .module(module, isPatched: true)
     }
 
     /// Gives the precompiled modules a plan names their new names, then emits the plan's module.
@@ -812,7 +861,7 @@ extension ModuleRelocator {
             renamer.refuse(refusedModules(in: (try? String(contentsOfFile: errors, encoding: .utf8)) ?? ""))
             return .failed("module job failed", firstLine(of: errors, for: target))
         }
-        return .module([UInt8](module))
+        return .module([UInt8](module), isPatched: false)
     }
 
     /// A file the module job read that is not as the old build saw it, if there is one. Then the

@@ -45,14 +45,46 @@ modules, for Xcode builds and for `swift build`:
 | --- | --- |
 | Plan | The Swift driver that built the target is run again with the arguments Swift Build recorded, plus `-driver-print-jobs`. It scans the dependencies at the new place and writes the target's explicit module map; no job runs. |
 | Rename | Comparing that map with the one of the old build gives the old and the new name of every precompiled module. The file gets the new name, whatever has that name already. The old name stays as a relative link to it: other precompiled modules and the debug information of object files still use it, and Clang refuses a module it finds in two files. |
-| Emit | If another target imports the target's module, the one job that only emits the module is run, with every output sent to a scratch directory. The compiler finds every imported module as the old build left it. |
-| Place | The emitted module replaces the old one and every byte-identical copy of it (inode, permissions and times stay). The size llbuild remembers for those files is corrected in `build.db`, and the new module map replaces the old one. |
+| Patch | If another target imports the target's module, the new names are written into that module, see below. |
+| Emit | A module that cannot be patched is emitted by the compiler: the one job that only emits the module is run, with every output sent to a scratch directory. The compiler finds every imported module as the old build left it. |
+| Place | The new module replaces the old one and every byte-identical copy of it (inode, permissions and times stay). The size llbuild remembers for those files is corrected in `build.db`, and the new module map replaces the old one. |
 
 The module has to be the one of the old build, only with the new names in it, or the targets
-that import it would no longer match it. So it is emitted from the sources the old build
+that import it would no longer match it. A patched module is that whatever became of its sources
+since. One that the compiler emits is made from the sources the old build
 compiled: a file that differs in the new checkout is read from the old checkout, provided it is
 still there as it was built. The files the job read are compared with llbuild's records
 afterwards; if one of them changed since the build, the result is discarded.
+
+### Writing the names into a module
+
+A Swift module is an LLVM bitstream. The paths of the checkout and the build folder in it are
+replaced like in any other file, as they keep their length. What is left are the names of the
+precompiled modules, and a hash in base 36 can come out a character shorter or longer. A module
+that the compiler emits at the new place differs from the old one in this and nothing else:
+
+| Where | What |
+| --- | --- |
+| input block, entries of the explicit module map | the file name of each precompiled module |
+| options block, options for Clang | `-fmodule-file=<name>=<path>` for each of them |
+| the length of each block around these | counted in words of 32 bits; a name with a character more can take a word more |
+| index block and SIL index block | the bit of the file at which each declaration, type, conformance, function and so on begins, in lists and in one hash table: all move with what stands before them |
+
+`ModulePatch` writes these anew. On a MissionControl seed all 62 modules came out byte for byte as
+the compiler emits them, in a tenth of a second together, where the module jobs and the driver runs
+to plan them took 160 s of processor time.
+
+The records are not a stable format. A module says which version of it it has, and only the
+versions in `ModulePatch.knownVersions` are patched: 0.1003, that of Swift 6.4. For a new one,
+compare the records of `index_block` in Swift's `ModuleFormat.h` and of `sil_index_block` in
+`SILFormat.h` with the ones `ModulePatch` lists, then a patched module with one the compiler emits.
+Until then, and whenever a module has an unknown record or names a precompiled module that its
+target's map does not have, the compiler emits it as before.
+
+A module job had a second use: the compiler refuses precompiled modules that do not match, and so
+the step found folders in which no build could succeed any more. Each precompiled module records
+the size of those it was built against, which is what the compiler compares. The step compares it
+as well before it patches, and a target with modules that do not match gets its module job.
 
 ### Names that are there already
 
@@ -107,7 +139,7 @@ costs what it cost before the step existed; everything else is unaffected.
 
 | Reason | Meaning |
 | --- | --- |
-| sources changed | A source file differs from what was built and the old checkout does not have it as built either. Typical when the seed was edited after its last build. |
+| sources changed | The module cannot be patched, and a source file differs from what was built and the old checkout does not have it as built either. Typical when the seed was edited after its last build. |
 | inputs changed | A header or module the job read is not as the old build saw it. |
 | no separate module job | The target is compiled in one compiler run (whole-module optimization), which emits the module along the way. |
 | driver failed, module job failed | The compiler's first error line follows as a note. |
@@ -128,8 +160,15 @@ nothing is reported with its exit status.
 
 ### Cost
 
-One driver run per target whose module is emitted again, about 1.4 s each and limited by the
-number of cores, and one module job per imported module. A target's module job runs as soon as
+Few driver runs, about 1.4 s each on an idle machine and limited by the number of cores: as many
+as it takes to learn every new name. On copies of a MissionControl seed with 360 targets, 12 runs
+instead of 72 planned the 108 targets that need new names, and the step took 5 s instead of 24 s
+and 34 s of processor time instead of 193 s (12 cores, load average 14 to 18). The longest driver
+run sets most of that. The scan of each of the other targets fills its folder of the
+implicit module cache when a build plans the target for the first time, no longer in the step.
+
+For modules that the compiler has to emit there is one driver run per target, and one module job
+per imported module. A target's module job runs as soon as
 the target is planned, on the thread that planned it, while the driver plans the others: the
 module jobs take longer than the driver runs, and their longest sets the end of the step. The
 targets whose module is emitted are planned first, the largest module first. In MissionControl
@@ -153,10 +192,11 @@ second round and the choice of targets took planning from 0.7 s to 3.3 s. On a M
 101 targets, each byte for byte the map the driver writes, and planning took 5.4 s instead of
 14 to 15 s.
 
-| Project | Swift targets | Planned | Emitted | Time |
-| --- | --- | --- | --- | --- |
-| SwiftMail | 30 | 6 | 1 | 2 s |
-| MissionControl (`swift build` and Xcode in one folder) | 285 | 104 | 67 | 28 s |
+| Project | Swift targets | Planned | Patched | Emitted | Time |
+| --- | --- | --- | --- | --- | --- |
+| SwiftMail, before modules were patched | 30 | 6 | – | 1 | 2 s |
+| MissionControl (`swift build` and Xcode in one folder), before | 285 | 104 | – | 67 | 28 s |
+| MissionControl | 360 | 12 | 62 | 0 | 5 s |
 
 ### What remains
 
