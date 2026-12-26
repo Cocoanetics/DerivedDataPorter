@@ -34,7 +34,9 @@
 #
 # Each --porter is labelled with its position, 1-ddporter, 2-ddporter, and listed below the table.
 # Prints one table: wall time, the phases of the CLI's timing line, peak memory, leftovers,
-# patched and indexed files, and the compiled files of the following build.
+# patched and indexed files, and the status and compiled files of the following build.
+# A failed following build is reported as failed, never as an incremental build; all measurements
+# are printed before the script exits non-zero. Use --keep to retain its build logs.
 set -euo pipefail
 zmodload zsh/datetime
 
@@ -137,6 +139,7 @@ ${porters[1]} relocate --from-worktree "$worktree" --to-worktree "${seed[1]}" \
 grep -E '^(total|leftovers)' "$work/seed.log"
 
 results=()
+failed=0
 for (( number = 1; number <= ${#porters}; number++ )); do
     porter=${porters[number]}
     # Builds are usually all named ddporter: the position keeps their indexes and logs apart.
@@ -161,22 +164,34 @@ for (( number = 1; number <= ${#porters}; number++ )); do
             log="$work/$label-$mode-$run.log"
             /usr/bin/time -l $porter relocate $arguments > "$log" 2> "$log.time"
             compiled=-
+            build_status=skipped
             if (( build )); then
                 # Swift Build names no compiled file in its output. The compiler leaves an object file
                 # alone that comes out as it was, but writes a source's diagnostics every time: count
                 # those that stand beside an object file.
                 touch "$log.built"
-                (cd "${dest[1]}" && swift build ${=BUILD_ARGUMENTS---build-tests} --scratch-path "${dest[2]}" \
-                    > "$log.build" 2>&1) || true
-                compiled=$(find "${dest[2]}" -path '*/Objects-normal/*' -name '*.dia' -newer "$log.built" \
-                    | while read -r dia; do if [[ -e ${dia%.dia}.o ]]; then echo; fi; done | wc -l | tr -d ' ')
+                if (cd "${dest[1]}" && swift build ${=BUILD_ARGUMENTS---build-tests} --scratch-path "${dest[2]}" \
+                    > "$log.build" 2>&1); then
+                    build_status=passed
+                    # Both Swift Build and the native SwiftPM build system write diagnostics beside
+                    # object files. Module and dependency-scan diagnostics have no object beside them.
+                    compiled=$(find "${dest[2]}" -name '*.dia' -newer "$log.built" -print0 \
+                        | while IFS= read -r -d '' dia; do
+                            if [[ -e ${dia%.dia}.o || -e ${dia%.dia}.swift.o ]]; then echo; fi
+                        done | wc -l | tr -d ' ')
+                else
+                    build_status=failed
+                    compiled=-
+                    failed=1
+                    echo "following build failed: $log.build (use --keep to retain logs)" >&2
+                fi
             fi
             wall=$(awk '/ real /{print $1}' "$log.time")
             rss=$(awk '/maximum resident set size/{printf "%.2f", $1 / 1073741824}' "$log.time")
             leftovers=$(awk '/^leftovers/{print $2}' "$log")
             timing=$(sed -n 's/^timing *//p' "$log")
             scan=$(sed -n 's/^scan: //p' "$log")
-            results+=("$label|$mode|$run|$wall|$rss|$leftovers|$compiled|$scan|$timing")
+            results+=("$label|$mode|$run|$wall|$rss|$leftovers|$compiled|$scan|$timing|$build_status")
         done
     done
 done
@@ -184,11 +199,11 @@ done
 echo
 for (( number = 1; number <= ${#porters}; number++ )); do echo "$number-${porters[number]:t}: ${porters[number]}"; done
 echo
-echo "| ddporter | index | run | wall s | peak RSS GB | leftovers | compiled after | scan |"
-echo "|---|---|---|---:|---:|---:|---:|---|"
+echo "| ddporter | index | run | wall s | peak RSS GB | leftovers | build after | compiled after | scan |"
+echo "|---|---|---|---:|---:|---:|---|---:|---|"
 for line in $results; do
     fields=("${(@s:|:)line}")
-    echo "| ${fields[1]} | ${fields[2]} | ${fields[3]} | ${fields[4]} | ${fields[5]} | ${fields[6]} | ${fields[7]} | ${fields[8]} |"
+    echo "| ${fields[1]} | ${fields[2]} | ${fields[3]} | ${fields[4]} | ${fields[5]} | ${fields[6]} | ${fields[10]} | ${fields[7]} | ${fields[8]} |"
 done
 echo
 echo "Phases (ms):"
@@ -196,3 +211,5 @@ for line in $results; do
     fields=("${(@s:|:)line}")
     echo "  ${fields[1]} ${fields[2]} #${fields[3]}: ${fields[9]}"
 done
+
+exit $failed
